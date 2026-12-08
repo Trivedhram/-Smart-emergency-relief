@@ -87,6 +87,21 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
+.svg-interactive:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hazard-pulse {
+    animation: none;
+  }
+  .btn,
+  .svg-interactive {
+    transition: none !important;
+  }
+}
+
 .skip-link {
   position: absolute;
   left: -9999px;

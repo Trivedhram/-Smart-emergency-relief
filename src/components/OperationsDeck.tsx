@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BarChart3,
@@ -14,6 +14,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { buildGoogleMapsRouteUrl } from '../engine/googleServices';
+import { SUPPLY_LABELS, SUPPLY_OPTIONS } from '../shared/constants';
 import type {
   CopilotResponse,
   OrderPriority,
@@ -39,13 +40,21 @@ interface OperationsDeckProps {
 
 type DeckTab = 'orders' | 'depots' | 'fleet' | 'analytics';
 
-const SUPPLY_OPTIONS: Array<{ value: SupplyType; label: string }> = [
-  { value: 'potable_water', label: 'Potable Water' },
-  { value: 'medical_kits', label: 'Medical Kits' },
-  { value: 'food_rations', label: 'Food Rations' },
-  { value: 'generators', label: 'Generators' },
-  { value: 'shelter_kits', label: 'Shelter Kits' },
-];
+const TAB_ORDER: DeckTab[] = ['orders', 'depots', 'fleet', 'analytics'];
+
+const PRIORITY_BADGE_MAP: Record<OrderPriority, { bg: string; fg: string; label: string }> = {
+  CRITICAL: { bg: 'rgba(244,63,94,0.18)', fg: '#fda4af', label: 'URGENT' },
+  HIGH: { bg: 'rgba(245,158,11,0.18)', fg: '#fde68a', label: 'HIGH' },
+  MEDIUM: { bg: 'rgba(59,130,246,0.18)', fg: '#93c5fd', label: 'NORMAL' },
+};
+
+const ORDER_STATUS_COLOR: Record<OrderStatus, string> = {
+  DELIVERED: '#10b981',
+  BLOCKED_WAIT: '#f43f5e',
+  REROUTING: '#f59e0b',
+  IN_TRANSIT: '#22d3ee',
+  PENDING: '#22d3ee',
+};
 
 function formatOrderStatus(status: OrderStatus, etaTicks: number): string {
   const mins = Math.max(2, etaTicks * 3);
@@ -85,6 +94,13 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
     Array<{ prompt: string; reply: CopilotResponse }>
   >([]);
 
+  const tabRefs = useRef<Record<DeckTab, HTMLButtonElement | null>>({
+    orders: null,
+    depots: null,
+    fleet: null,
+    analytics: null,
+  });
+
   useEffect(() => {
     if (quickOrderTarget) {
       setTab('orders');
@@ -93,19 +109,40 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
     }
   }, [quickOrderTarget]);
 
-  const recipientNodes = state.nodes.filter(
-    (n) => n.kind === 'hospital' || n.kind === 'shelter'
+  const nodeMap = useMemo(() => new Map(state.nodes.map((n) => [n.id, n])), [state.nodes]);
+  const recipientNodes = useMemo(
+    () => state.nodes.filter((n) => n.kind === 'hospital' || n.kind === 'shelter'),
+    [state.nodes]
   );
-  const depotNodes = state.nodes.filter((n) => n.kind === 'depot' || n.kind === 'hub');
+  const depotNodes = useMemo(
+    () => state.nodes.filter((n) => n.kind === 'depot' || n.kind === 'hub'),
+    [state.nodes]
+  );
 
   const visibleOrders =
     orderFilter === 'active'
       ? state.orders.filter((o) => o.status !== 'DELIVERED')
       : state.orders;
 
+  const handleTabKeyDown = (e: React.KeyboardEvent, current: DeckTab) => {
+    const idx = TAB_ORDER.indexOf(current);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % TAB_ORDER.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = TAB_ORDER.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const nextTab = TAB_ORDER[nextIdx];
+      setTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    }
+  };
+
   const handleOrderSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onCreateOrder({ targetNodeId, supplyType, quantity, priority });
+    const clampedQty = Math.max(5, Math.min(400, Number.isFinite(quantity) ? quantity : 90));
+    onCreateOrder({ targetNodeId, supplyType, quantity: clampedQty, priority });
     setShowOrderForm(false);
   };
 
@@ -129,7 +166,8 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
   };
 
   return (
-    <div
+    <aside
+      aria-label="Operations Deck"
       className="panel"
       style={{
         display: 'flex',
@@ -139,7 +177,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
         overflow: 'hidden',
       }}
     >
-      {/* Tab Bar */}
+      {/* WAI-ARIA Tab Bar */}
       <div
         role="tablist"
         aria-label="Operations Deck sections"
@@ -152,22 +190,27 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
       >
         {(
           [
-            { id: 'orders', label: `Orders (${state.metrics.activeOrders})`, icon: <ClipboardList size={14} /> },
-            { id: 'depots', label: 'Warehouses', icon: <Package size={14} /> },
-            { id: 'fleet', label: `Vehicles (${state.vehicles.length})`, icon: <Truck size={14} /> },
-            { id: 'analytics', label: 'AI Copilot', icon: <BarChart3 size={14} /> },
+            { id: 'orders', label: `Orders (${state.metrics.activeOrders})`, icon: <ClipboardList size={14} aria-hidden="true" /> },
+            { id: 'depots', label: 'Warehouses', icon: <Package size={14} aria-hidden="true" /> },
+            { id: 'fleet', label: `Vehicles (${state.vehicles.length})`, icon: <Truck size={14} aria-hidden="true" /> },
+            { id: 'analytics', label: 'AI Copilot', icon: <BarChart3 size={14} aria-hidden="true" /> },
           ] as Array<{ id: DeckTab; label: string; icon: React.ReactNode }>
         ).map((item) => {
           const active = tab === item.id;
           return (
             <button
               key={item.id}
+              ref={(el) => {
+                tabRefs.current[item.id] = el;
+              }}
               id={`tab-${item.id}`}
               role="tab"
               aria-selected={active}
               aria-controls={`panel-${item.id}`}
+              tabIndex={active ? 0 : -1}
               type="button"
               onClick={() => setTab(item.id)}
+              onKeyDown={(e) => handleTabKeyDown(e, item.id)}
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -195,6 +238,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
         id={`panel-${tab}`}
         role="tabpanel"
         aria-labelledby={`tab-${tab}`}
+        tabIndex={0}
         style={{ flex: 1, overflowY: 'auto', padding: 13, display: 'flex', flexDirection: 'column', gap: 11 }}
       >
         {tab === 'orders' && (
@@ -223,9 +267,10 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
               <button
                 type="button"
                 className="btn btn-primary"
+                aria-expanded={showOrderForm}
                 onClick={() => setShowOrderForm((v) => !v)}
               >
-                <PlusCircle size={14} />
+                <PlusCircle size={14} aria-hidden="true" />
                 {showOrderForm ? 'Cancel' : 'Send Emergency Aid'}
               </button>
             </div>
@@ -276,11 +321,12 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                     </select>
                   </label>
                   <label style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                    Amount (Units)
+                    Amount (5–400 Units)
                     <input
                       type="number"
                       min={5}
                       max={400}
+                      required
                       value={quantity}
                       onChange={(e) => setQuantity(Number(e.target.value))}
                       style={selectStyle}
@@ -312,26 +358,12 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                 </div>
               ) : (
                 visibleOrders.map((order) => {
-                  const prioColors =
-                    order.priority === 'CRITICAL'
-                      ? { bg: 'rgba(244,63,94,0.18)', fg: '#fda4af', label: 'URGENT' }
-                      : order.priority === 'HIGH'
-                        ? { bg: 'rgba(245,158,11,0.18)', fg: '#fde68a', label: 'HIGH' }
-                        : { bg: 'rgba(59,130,246,0.18)', fg: '#93c5fd', label: 'NORMAL' };
-
-                  const statusColor =
-                    order.status === 'DELIVERED'
-                      ? '#10b981'
-                      : order.status === 'BLOCKED_WAIT'
-                        ? '#f43f5e'
-                        : order.status === 'REROUTING'
-                          ? '#f59e0b'
-                          : '#22d3ee';
-
+                  const prioColors = PRIORITY_BADGE_MAP[order.priority];
+                  const statusColor = ORDER_STATUS_COLOR[order.status];
                   const supNode = order.assignedSupplierId
-                    ? state.nodes.find((n) => n.id === order.assignedSupplierId)
+                    ? nodeMap.get(order.assignedSupplierId)
                     : undefined;
-                  const dstNode = state.nodes.find((n) => n.id === order.targetNodeId);
+                  const dstNode = nodeMap.get(order.targetNodeId);
 
                   return (
                     <div
@@ -382,16 +414,15 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                             gap: 4,
                           }}
                         >
-                          {order.status === 'DELIVERED' && <CheckCircle2 size={13} />}
+                          {order.status === 'DELIVERED' && <CheckCircle2 size={13} aria-hidden="true" />}
                           {formatOrderStatus(order.status, order.etaTicks)}
                         </span>
                       </div>
 
                       <div style={{ marginTop: 6, fontSize: 13, fontWeight: 700, color: '#f8fafc' }}>
-                        {order.quantity} {order.supplyType.replace('_', ' ')}
+                        {order.quantity} {SUPPLY_LABELS[order.supplyType]}
                       </div>
 
-                      {/* Clear Origin -> Destination flow */}
                       <div
                         style={{
                           marginTop: 4,
@@ -404,7 +435,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                         }}
                       >
                         <span>From: <strong>{order.assignedSupplierName ?? 'Searching depots...'}</strong></span>
-                        <ArrowRight size={12} color="#22d3ee" />
+                        <ArrowRight size={12} color="#22d3ee" aria-hidden="true" />
                         <span>To: <strong>{order.targetNodeName}</strong></span>
                       </div>
 
@@ -453,7 +484,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                             fontWeight: 500,
                           }}
                         >
-                          <ExternalLink size={11} />
+                          <ExternalLink size={11} aria-hidden="true" />
                           Open Route in Google Maps
                         </a>
                       )}
@@ -500,7 +531,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                     style={{ fontSize: 11, padding: '5px 9px' }}
                     onClick={() => onRestockDepot(depot.id)}
                   >
-                    <RefreshCw size={12} />
+                    <RefreshCw size={12} aria-hidden="true" />
                     Refill 100%
                   </button>
                 </div>
@@ -530,6 +561,11 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                           </span>
                         </div>
                         <div
+                          role="progressbar"
+                          aria-label={`${depot.name} ${label}`}
+                          aria-valuenow={pct}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
                           style={{
                             height: 6,
                             borderRadius: 3,
@@ -617,10 +653,11 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                     <button
                       type="button"
                       className={`btn ${veh.status === 'DISABLED' ? 'btn-primary' : 'btn-danger'}`}
+                      aria-pressed={veh.status === 'DISABLED'}
                       style={{ fontSize: 11, padding: '5px 9px' }}
                       onClick={() => onToggleVehicleFault(veh.id)}
                     >
-                      <Wrench size={12} />
+                      <Wrench size={12} aria-hidden="true" />
                       {veh.status === 'DISABLED' ? 'Repair Vehicle' : 'Break Down'}
                     </button>
                   </div>
@@ -645,7 +682,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                     <div style={{ marginTop: 4, fontSize: 11.5, color: '#22d3ee' }}>
                       Carrying {veh.assignedOrderId}
                       {cargoEntries.length > 0 &&
-                        ` (${cargoEntries.map(([k, v]) => `${v} ${k.replace('_', ' ')}`).join(', ')})`}
+                        ` (${cargoEntries.map(([k, v]) => `${v} ${SUPPLY_LABELS[k as SupplyType] ?? k}`).join(', ')})`}
                     </div>
                   )}
                 </div>
@@ -680,6 +717,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
 
             {/* Swarm Command Copilot */}
             <div
+              aria-busy={copilotBusy}
               style={{
                 background: 'var(--bg-panel-elevated)',
                 border: '1px solid var(--border-strong)',
@@ -692,7 +730,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Sparkles size={15} color="#22d3ee" />
+                  <Sparkles size={15} color="#22d3ee" aria-hidden="true" />
                   <span style={{ fontSize: 13, fontWeight: 700 }}>AI Command Assistant</span>
                 </div>
                 <span className="badge" style={{ background: 'rgba(34,211,238,0.12)', color: '#22d3ee' }}>
@@ -723,7 +761,7 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
                   aria-label="Send command to AI Assistant"
                   disabled={copilotBusy}
                 >
-                  <Send size={13} />
+                  <Send size={13} aria-hidden="true" />
                 </button>
               </form>
 
@@ -785,17 +823,17 @@ export const OperationsDeck: React.FC<OperationsDeckProps> = ({
           </div>
         )}
       </div>
-    </div>
+    </aside>
   );
 };
 
-const SparklineCard: React.FC<{
+const SparklineCard = React.memo<{
   title: string;
   data: TelemetryPoint[];
   accessor: (p: TelemetryPoint) => number;
   color: string;
   latest: string;
-}> = ({ title, data, accessor, color, latest }) => {
+}>(({ title, data, accessor, color, latest }) => {
   const width = 300;
   const height = 52;
   const values = data.map(accessor);
@@ -825,12 +863,17 @@ const SparklineCard: React.FC<{
           {latest}
         </strong>
       </div>
-      <svg viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', height: 48 }}>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={`${title} trend chart: current value ${latest}`}
+        style={{ width: '100%', height: 48 }}
+      >
         <polyline fill="none" stroke={color} strokeWidth="2.4" points={points} />
       </svg>
     </div>
   );
-};
+});
 
 const selectStyle: React.CSSProperties = {
   display: 'block',

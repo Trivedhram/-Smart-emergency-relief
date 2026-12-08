@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CloudRain,
@@ -10,6 +10,7 @@ import {
   Navigation,
   PlusCircle,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import type { MapNode, RoadEdge, SimulationState, Vehicle } from '../shared/types';
 import {
@@ -33,6 +34,13 @@ interface TacticalMapProps {
 }
 
 type MapMode = 'tactical' | 'google';
+
+function handleActivateKey(ev: React.KeyboardEvent, action: () => void) {
+  if (ev.key === 'Enter' || ev.key === ' ') {
+    ev.preventDefault();
+    action();
+  }
+}
 
 function buildEdgeSvgPath(edge: RoadEdge, nodeMap: Map<string, MapNode>): string {
   const from = nodeMap.get(edge.from);
@@ -100,6 +108,32 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
   const nodeMap = useMemo(() => new Map(state.nodes.map((n) => [n.id, n])), [state.nodes]);
   const edgeMap = useMemo(() => new Map(state.edges.map((e) => [e.id, e])), [state.edges]);
 
+  const edgeSvgPaths = useMemo(
+    () => new Map(state.edges.map((edge) => [edge.id, buildEdgeSvgPath(edge, nodeMap)])),
+    [state.edges, nodeMap]
+  );
+
+  useEffect(() => {
+    const handleEscape = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      if (dropHazardMode) onToggleDropHazardMode();
+      else if (selectedNodeId) onSelectNode(null);
+      else if (selectedVehicleId) setSelectedVehicleId(null);
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [dropHazardMode, selectedNodeId, selectedVehicleId, onToggleDropHazardMode, onSelectNode]);
+
+  const activeOrderCountsByNode = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const o of state.orders) {
+      if (o.status !== 'DELIVERED') {
+        counts.set(o.targetNodeId, (counts.get(o.targetNodeId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [state.orders]);
+
   const activeDeliveries = useMemo(
     () =>
       state.orders.filter(
@@ -112,7 +146,11 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     [state.orders, nodeMap]
   );
 
-  // Compute current Google Maps embed URL & external URL based on user selection
+  const selectedVehicle = useMemo(
+    () => (selectedVehicleId ? state.vehicles.find((v) => v.id === selectedVehicleId) ?? null : null),
+    [selectedVehicleId, state.vehicles]
+  );
+
   const googleTarget = useMemo(() => {
     if (googleFocusOrderId) {
       const ord = activeDeliveries.find((o) => o.id === googleFocusOrderId);
@@ -138,16 +176,13 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
       };
     }
 
-    if (selectedVehicleId) {
-      const veh = state.vehicles.find((v) => v.id === selectedVehicleId);
-      if (veh) {
-        const gps = coordsToLatLon(veh.position.x, veh.position.y);
-        return {
-          label: `${veh.callsign} GPS (${gps.lat.toFixed(4)}, ${gps.lon.toFixed(4)})`,
-          embedUrl: buildGoogleMapsEmbedUrl(gps.lat, gps.lon, 13),
-          externalUrl: buildGoogleMapsPointUrl(gps.lat, gps.lon),
-        };
-      }
+    if (selectedVehicle) {
+      const gps = coordsToLatLon(selectedVehicle.position.x, selectedVehicle.position.y);
+      return {
+        label: `${selectedVehicle.callsign} GPS (${gps.lat.toFixed(4)}, ${gps.lon.toFixed(4)})`,
+        embedUrl: buildGoogleMapsEmbedUrl(gps.lat, gps.lon, 13),
+        externalUrl: buildGoogleMapsPointUrl(gps.lat, gps.lon),
+      };
     }
 
     return {
@@ -155,7 +190,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
       embedUrl: buildGoogleMapsEmbedUrl(29.75, -95.3, 11),
       externalUrl: buildGoogleMapsPointUrl(29.75, -95.3),
     };
-  }, [googleFocusOrderId, activeDeliveries, selectedNodeId, selectedVehicleId, nodeMap, state.vehicles]);
+  }, [googleFocusOrderId, activeDeliveries, selectedNodeId, selectedVehicle, nodeMap]);
 
   const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!dropHazardMode || !svgRef.current) return;
@@ -165,12 +200,8 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     onInjectHazardAt(Math.round(x), Math.round(y));
   };
 
-  const selectedVehicle = selectedVehicleId
-    ? state.vehicles.find((v) => v.id === selectedVehicleId) ?? null
-    : null;
-
   return (
-    <div className="panel" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+    <section aria-label="Disaster and Delivery Map" className="panel" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       {/* Clean Header Bar */}
       <div
         style={{
@@ -185,13 +216,13 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-          <MapIcon size={17} color="#22d3ee" />
+          <MapIcon size={17} color="#22d3ee" aria-hidden="true" />
           <div>
-            <div style={{ fontSize: 14, fontWeight: 700, color: '#f8fafc' }}>
+            <h2 style={{ margin: 0, fontSize: 14, fontWeight: 700, color: '#f8fafc' }}>
               Live Disaster &amp; Delivery Map
-            </div>
+            </h2>
             <div style={{ fontSize: 11.5, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 5 }}>
-              <Info size={12} color="#22d3ee" />
+              <Info size={12} color="#22d3ee" aria-hidden="true" />
               {mapMode === 'tactical'
                 ? 'Click any road to block/open it • Click any Facility or Vehicle to inspect & link Google Maps'
                 : 'Viewing real-world Google Maps linked to your active disaster theater & routes'}
@@ -200,7 +231,6 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          {/* Tactical vs Google Maps Mode Toggle */}
           <div
             role="group"
             aria-label="Map display mode"
@@ -228,7 +258,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                 color: mapMode === 'tactical' ? '#ffffff' : 'var(--text-secondary)',
               }}
             >
-              <MapIcon size={13} />
+              <MapIcon size={13} aria-hidden="true" />
               Tactical Grid
             </button>
             <button
@@ -248,7 +278,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                 color: mapMode === 'google' ? '#ffffff' : 'var(--text-secondary)',
               }}
             >
-              <Globe size={13} />
+              <Globe size={13} aria-hidden="true" />
               Google Maps
             </button>
           </div>
@@ -266,9 +296,10 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
               <button
                 type="button"
                 className={`btn ${dropHazardMode ? 'btn-danger' : 'btn-amber'}`}
+                aria-pressed={dropHazardMode}
                 onClick={onToggleDropHazardMode}
               >
-                <Crosshair size={14} />
+                <Crosshair size={14} aria-hidden="true" />
                 {dropHazardMode ? 'Click Map to Drop Flood (Cancel)' : 'Drop Flood on Map'}
               </button>
             </>
@@ -281,7 +312,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             className="btn"
             style={{ textDecoration: 'none', color: '#22d3ee' }}
           >
-            <ExternalLink size={13} />
+            <ExternalLink size={13} aria-hidden="true" />
             Open Google Maps
           </a>
         </div>
@@ -293,7 +324,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           <svg
             ref={svgRef}
             viewBox="0 0 1000 640"
-            role="img"
+            role="group"
             aria-label={`Interactive regional emergency map for ${state.scenarioName} with ${state.hazards.length} active hazards and ${state.vehicles.length} vehicles`}
             onClick={handleSvgClick}
             style={{
@@ -322,37 +353,44 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                 <stop offset="65%" stopColor="#d97706" stopOpacity="0.2" />
                 <stop offset="100%" stopColor="#92400e" stopOpacity="0" />
               </radialGradient>
+              <radialGradient id="smokeGrad" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="#94a3b8" stopOpacity="0.46" />
+                <stop offset="65%" stopColor="#64748b" stopOpacity="0.22" />
+                <stop offset="100%" stopColor="#334155" stopOpacity="0" />
+              </radialGradient>
             </defs>
 
-            <rect width="1000" height="640" fill="url(#tacticalGrid)" />
+            <rect width="1000" height="640" fill="url(#tacticalGrid)" aria-hidden="true" />
 
             {/* Topographic River & Eastbay Coastline */}
-            <path
-              d="M 940,0 C 905,110 950,240 935,380 C 920,495 860,575 790,640 L 1000,640 L 1000,0 Z"
-              fill="rgba(14, 65, 110, 0.24)"
-              stroke="rgba(56, 189, 248, 0.24)"
-              strokeWidth="1.5"
-            />
-            <path
-              d="M 0,435 C 160,415 260,340 385,355 C 510,370 595,315 735,345 C 830,365 890,345 942,350"
-              fill="none"
-              stroke="rgba(14, 165, 233, 0.24)"
-              strokeWidth="22"
-              strokeLinecap="round"
-            />
-            <path
-              d="M 0,435 C 160,415 260,340 385,355 C 510,370 595,315 735,345 C 830,365 890,345 942,350"
-              fill="none"
-              stroke="rgba(56, 189, 248, 0.35)"
-              strokeWidth="2"
-              strokeDasharray="6 6"
-            />
-            <text x="410" y="340" fill="rgba(125, 211, 252, 0.55)" fontSize="10" fontWeight="600" letterSpacing="2">
-              CEDAR RIVER
-            </text>
-            <text x="900" y="612" fill="rgba(125, 211, 252, 0.55)" fontSize="10" fontWeight="600" letterSpacing="2">
-              COAST
-            </text>
+            <g aria-hidden="true">
+              <path
+                d="M 940,0 C 905,110 950,240 935,380 C 920,495 860,575 790,640 L 1000,640 L 1000,0 Z"
+                fill="rgba(14, 65, 110, 0.24)"
+                stroke="rgba(56, 189, 248, 0.24)"
+                strokeWidth="1.5"
+              />
+              <path
+                d="M 0,435 C 160,415 260,340 385,355 C 510,370 595,315 735,345 C 830,365 890,345 942,350"
+                fill="none"
+                stroke="rgba(14, 165, 233, 0.24)"
+                strokeWidth="22"
+                strokeLinecap="round"
+              />
+              <path
+                d="M 0,435 C 160,415 260,340 385,355 C 510,370 595,315 735,345 C 830,365 890,345 942,350"
+                fill="none"
+                stroke="rgba(56, 189, 248, 0.35)"
+                strokeWidth="2"
+                strokeDasharray="6 6"
+              />
+              <text x="410" y="340" fill="rgba(125, 211, 252, 0.55)" fontSize="10" fontWeight="600" letterSpacing="2">
+                CEDAR RIVER
+              </text>
+              <text x="900" y="612" fill="rgba(125, 211, 252, 0.55)" fontSize="10" fontWeight="600" letterSpacing="2">
+                COAST
+              </text>
+            </g>
 
             {/* Weather Hazard Polygons */}
             {state.hazards.map((haz) => {
@@ -361,16 +399,20 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                   ? 'url(#cycloneGrad)'
                   : haz.type === 'LANDSLIDE'
                     ? 'url(#landslideGrad)'
-                    : 'url(#floodGrad)';
+                    : haz.type === 'WILDFIRE_SMOKE'
+                      ? 'url(#smokeGrad)'
+                      : 'url(#floodGrad)';
               const ringColor =
                 haz.type === 'CYCLONE_CELL'
                   ? '#fb7185'
                   : haz.type === 'LANDSLIDE'
                     ? '#fbbf24'
-                    : '#38bdf8';
+                    : haz.type === 'WILDFIRE_SMOKE'
+                      ? '#cbd5e1'
+                      : '#38bdf8';
 
               return (
-                <g key={haz.id} style={{ pointerEvents: 'none' }}>
+                <g key={haz.id} aria-hidden="true" style={{ pointerEvents: 'none' }}>
                   <circle
                     cx={haz.x}
                     cy={haz.y}
@@ -404,7 +446,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
 
             {/* Road Network Corridors */}
             {state.edges.map((edge) => {
-              const pathD = buildEdgeSvgPath(edge, nodeMap);
+              const pathD = edgeSvgPaths.get(edge.id) ?? '';
               const isHovered = hoveredEdge?.id === edge.id;
               const strokeColor =
                 edge.status === 'BLOCKED'
@@ -416,22 +458,21 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
               return (
                 <g
                   key={edge.id}
+                  className="svg-interactive"
                   role="button"
                   tabIndex={0}
-                  aria-label={`${edge.name} (${edge.status}, risk ${Math.round(edge.hazardRisk * 100)}%). Press Enter to ${edge.manualClosure ? 'reopen' : 'close'} corridor.`}
+                  aria-pressed={edge.manualClosure}
+                  aria-label={`${edge.name} (${edge.status}, risk ${Math.round(edge.hazardRisk * 100)}%). Activate to ${edge.manualClosure ? 'reopen' : 'close'} corridor.`}
                   onMouseEnter={() => setHoveredEdge(edge)}
                   onMouseLeave={() => setHoveredEdge(null)}
+                  onFocus={() => setHoveredEdge(edge)}
+                  onBlur={() => setHoveredEdge(null)}
                   onClick={(ev) => {
                     if (dropHazardMode) return;
                     ev.stopPropagation();
                     onToggleEdge(edge.id);
                   }}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter' || ev.key === ' ') {
-                      ev.preventDefault();
-                      onToggleEdge(edge.id);
-                    }
-                  }}
+                  onKeyDown={(ev) => handleActivateKey(ev, () => onToggleEdge(edge.id))}
                   style={{ cursor: dropHazardMode ? 'crosshair' : 'pointer' }}
                 >
                   <path d={pathD} fill="none" stroke="transparent" strokeWidth="18" />
@@ -481,6 +522,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                       strokeWidth={veh.airCapable ? 2.6 : 3.2}
                       strokeDasharray={veh.airCapable ? '4 5' : '9 5'}
                       strokeOpacity="0.95"
+                      aria-hidden="true"
                       style={{ pointerEvents: 'none' }}
                     />
                   );
@@ -500,15 +542,19 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                         ? '#22d3ee'
                         : '#64748b';
 
-              const activeOrdersToNode = state.orders.filter(
-                (o) => o.targetNodeId === node.id && o.status !== 'DELIVERED'
-              ).length;
-
+              const activeOrdersToNode = activeOrderCountsByNode.get(node.id) ?? 0;
               const labelWidth = Math.max(84, node.name.length * 6.1 + 14);
+
+              const selectNode = () => {
+                setSelectedVehicleId(null);
+                setGoogleFocusOrderId(null);
+                onSelectNode(isSelected ? null : node.id);
+              };
 
               return (
                 <g
                   key={node.id}
+                  className="svg-interactive"
                   role="button"
                   tabIndex={0}
                   aria-label={`${node.name} (${node.kind})`}
@@ -516,18 +562,9 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                   onClick={(ev) => {
                     if (dropHazardMode) return;
                     ev.stopPropagation();
-                    setSelectedVehicleId(null);
-                    setGoogleFocusOrderId(null);
-                    onSelectNode(isSelected ? null : node.id);
+                    selectNode();
                   }}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter' || ev.key === ' ') {
-                      ev.preventDefault();
-                      setSelectedVehicleId(null);
-                      setGoogleFocusOrderId(null);
-                      onSelectNode(isSelected ? null : node.id);
-                    }
-                  }}
+                  onKeyDown={(ev) => handleActivateKey(ev, selectNode)}
                   style={{ cursor: dropHazardMode ? 'crosshair' : 'pointer' }}
                 >
                   {isSelected && (
@@ -594,7 +631,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                   )}
 
                   {activeOrdersToNode > 0 && (
-                    <g>
+                    <g aria-hidden="true">
                       <circle cx={node.coords.x + 12} cy={node.coords.y - 12} r="8" fill="#f43f5e" />
                       <text
                         x={node.coords.x + 12}
@@ -610,7 +647,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                   )}
 
                   {node.kind !== 'junction' && (
-                    <g style={{ pointerEvents: 'none' }}>
+                    <g aria-hidden="true" style={{ pointerEvents: 'none' }}>
                       <rect
                         x={node.coords.x - labelWidth / 2}
                         y={node.coords.y + 15}
@@ -637,7 +674,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
               );
             })}
 
-            {/* Live Moving Fleet Vehicles (clickable for GPS & Google Maps tracking) */}
+            {/* Live Moving Fleet Vehicles */}
             {state.vehicles.map((veh) => {
               const isVehSelected = selectedVehicleId === veh.id;
               const vColor =
@@ -651,28 +688,27 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                         ? '#22d3ee'
                         : '#10b981';
 
+              const selectVeh = () => {
+                onSelectNode(null);
+                setGoogleFocusOrderId(null);
+                setSelectedVehicleId(isVehSelected ? null : veh.id);
+              };
+
               return (
                 <g
                   key={veh.id}
+                  className="svg-interactive"
                   role="button"
                   tabIndex={0}
-                  aria-label={`Inspect ${veh.callsign} GPS location`}
+                  aria-pressed={isVehSelected}
+                  aria-label={`Inspect ${veh.callsign} GPS location (${veh.status})`}
                   transform={`translate(${veh.position.x}, ${veh.position.y})`}
                   onClick={(ev) => {
                     if (dropHazardMode) return;
                     ev.stopPropagation();
-                    onSelectNode(null);
-                    setGoogleFocusOrderId(null);
-                    setSelectedVehicleId(isVehSelected ? null : veh.id);
+                    selectVeh();
                   }}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter' || ev.key === ' ') {
-                      ev.preventDefault();
-                      onSelectNode(null);
-                      setGoogleFocusOrderId(null);
-                      setSelectedVehicleId(isVehSelected ? null : veh.id);
-                    }
-                  }}
+                  onKeyDown={(ev) => handleActivateKey(ev, selectVeh)}
                   style={{ cursor: dropHazardMode ? 'crosshair' : 'pointer', transition: 'transform 0.35s linear' }}
                 >
                   {isVehSelected && (
@@ -723,6 +759,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
 
           {/* Map Legend */}
           <div
+            aria-label="Map Legend"
             style={{
               position: 'absolute',
               top: 10,
@@ -740,28 +777,29 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             }}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span style={{ width: 9, height: 9, borderRadius: 2, background: '#10b981' }} /> Supply Depot
+              <span style={{ width: 9, height: 9, borderRadius: 2, background: '#10b981' }} aria-hidden="true" /> Supply Depot
             </span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span style={{ width: 9, height: 9, borderRadius: 9, background: '#f43f5e' }} /> Hospital
+              <span style={{ width: 9, height: 9, borderRadius: 9, background: '#f43f5e' }} aria-hidden="true" /> Hospital
             </span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span style={{ width: 9, height: 9, borderRadius: 9, background: '#f59e0b' }} /> Relief Shelter
+              <span style={{ width: 9, height: 9, borderRadius: 9, background: '#f59e0b' }} aria-hidden="true" /> Relief Shelter
             </span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span style={{ width: 14, height: 2.5, background: '#22d3ee' }} /> Truck Route
+              <span style={{ width: 14, height: 2.5, background: '#22d3ee' }} aria-hidden="true" /> Truck Route
             </span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span style={{ width: 14, height: 2.5, background: '#c084fc' }} /> Air Drone
+              <span style={{ width: 14, height: 2.5, background: '#c084fc' }} aria-hidden="true" /> Air Drone
             </span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span style={{ width: 14, height: 2.5, background: '#f43f5e' }} /> Blocked Road
+              <span style={{ width: 14, height: 2.5, background: '#f43f5e' }} aria-hidden="true" /> Blocked Road
             </span>
           </div>
 
           {/* Road Hover Inspection HUD */}
           {hoveredEdge && (
             <div
+              role="status"
               style={{
                 position: 'absolute',
                 bottom: 12,
@@ -777,11 +815,11 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 4 }}>
                 {hoveredEdge.status === 'BLOCKED' ? (
-                  <ShieldAlert size={15} color="#f43f5e" />
+                  <ShieldAlert size={15} color="#f43f5e" aria-hidden="true" />
                 ) : hoveredEdge.status === 'DEGRADED' ? (
-                  <AlertTriangle size={15} color="#f59e0b" />
+                  <AlertTriangle size={15} color="#f59e0b" aria-hidden="true" />
                 ) : (
-                  <CloudRain size={15} color="#22d3ee" />
+                  <CloudRain size={15} color="#22d3ee" aria-hidden="true" />
                 )}
                 <strong style={{ color: '#f8fafc' }}>{hoveredEdge.name}</strong>
                 <span
@@ -837,7 +875,6 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
       ) : (
         /* Mode 2: Embedded Live Google Maps View */
         <div style={{ display: 'flex', flexDirection: 'column', background: '#050a14' }}>
-          {/* Google Maps Focus Selector Strip */}
           <div
             style={{
               display: 'flex',
@@ -855,6 +892,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
             </span>
             <button
               type="button"
+              aria-pressed={!googleFocusOrderId && !selectedNodeId && !selectedVehicleId}
               className={`btn ${!googleFocusOrderId && !selectedNodeId && !selectedVehicleId ? 'btn-primary' : ''}`}
               style={{ padding: '4px 9px', fontSize: 11 }}
               onClick={() => {
@@ -869,6 +907,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
               <button
                 key={ord.id}
                 type="button"
+                aria-pressed={googleFocusOrderId === ord.id}
                 className={`btn ${googleFocusOrderId === ord.id ? 'btn-primary' : ''}`}
                 style={{ padding: '4px 9px', fontSize: 11 }}
                 onClick={() => {
@@ -877,7 +916,7 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                   setGoogleFocusOrderId(ord.id);
                 }}
               >
-                <Navigation size={11} />
+                <Navigation size={11} aria-hidden="true" />
                 {ord.assignedVehicleCallsign?.split(' ')[0] ?? ord.id} → {ord.targetNodeName}
               </button>
             ))}
@@ -929,15 +968,64 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
                 fontWeight: 600,
               }}
             >
-              <ExternalLink size={12} />
+              <ExternalLink size={12} aria-hidden="true" />
               Launch Full Interactive Google Maps
             </a>
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 };
+
+const InspectorShell: React.FC<{
+  title: string;
+  monoTitle?: boolean;
+  onClose: () => void;
+  children: React.ReactNode;
+}> = ({ title, monoTitle, onClose, children }) => (
+  <div
+    role="region"
+    aria-label={`${title} details`}
+    style={{
+      position: 'absolute',
+      bottom: 12,
+      right: 12,
+      background: 'rgba(7, 13, 25, 0.96)',
+      border: '1px solid var(--border-strong)',
+      borderRadius: 10,
+      padding: '11px 13px',
+      width: 285,
+      fontSize: 12,
+      boxShadow: '0 8px 24px rgba(0,0,0,0.55)',
+    }}
+  >
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+      <strong className={monoTitle ? 'mono' : undefined} style={{ color: '#f8fafc', fontSize: 13 }}>
+        {title}
+      </strong>
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label={`Close ${title} inspector`}
+        style={{
+          background: 'none',
+          border: 'none',
+          color: 'var(--text-muted)',
+          cursor: 'pointer',
+          padding: 4,
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          borderRadius: 4,
+        }}
+      >
+        <X size={15} aria-hidden="true" />
+      </button>
+    </div>
+    {children}
+  </div>
+);
 
 const NodeQuickInspector: React.FC<{
   node: MapNode;
@@ -948,38 +1036,7 @@ const NodeQuickInspector: React.FC<{
   const isRecipient = node.kind === 'hospital' || node.kind === 'shelter';
 
   return (
-    <div
-      style={{
-        position: 'absolute',
-        bottom: 12,
-        right: 12,
-        background: 'rgba(7, 13, 25, 0.96)',
-        border: '1px solid var(--border-strong)',
-        borderRadius: 10,
-        padding: '11px 13px',
-        width: 285,
-        fontSize: 12,
-        boxShadow: '0 8px 24px rgba(0,0,0,0.55)',
-      }}
-    >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong style={{ color: '#f8fafc', fontSize: 13 }}>{node.name}</strong>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={`Close ${node.name} inspector`}
-          style={{
-            background: 'none',
-            border: 'none',
-            color: 'var(--text-muted)',
-            cursor: 'pointer',
-            fontSize: 16,
-            padding: '2px 6px',
-          }}
-        >
-          ×
-        </button>
-      </div>
+    <InspectorShell title={node.name} onClose={onClose}>
       <div style={{ color: 'var(--text-muted)', fontSize: 11, marginTop: 2 }}>
         {node.kind.toUpperCase()} • GPS {node.coords.lat.toFixed(4)}, {node.coords.lon.toFixed(4)}
         {node.populationAffected ? ` • ${node.populationAffected.toLocaleString()} people` : ''}
@@ -1017,7 +1074,7 @@ const NodeQuickInspector: React.FC<{
             style={{ justifyContent: 'center', fontSize: 11.5 }}
             onClick={() => onQuickDispatchNode(node.id)}
           >
-            <PlusCircle size={13} />
+            <PlusCircle size={13} aria-hidden="true" />
             Send Emergency Supplies Here
           </button>
         )}
@@ -1027,7 +1084,7 @@ const NodeQuickInspector: React.FC<{
           style={{ justifyContent: 'center', fontSize: 11.5 }}
           onClick={onFocusGoogleMaps}
         >
-          <Globe size={13} color="#22d3ee" />
+          <Globe size={13} color="#22d3ee" aria-hidden="true" />
           Show on Embedded Google Maps
         </button>
         <a
@@ -1044,11 +1101,11 @@ const NodeQuickInspector: React.FC<{
             textDecoration: 'none',
           }}
         >
-          <ExternalLink size={12} />
+          <ExternalLink size={12} aria-hidden="true" />
           Open in New Google Maps Tab
         </a>
       </div>
-    </div>
+    </InspectorShell>
   );
 };
 
@@ -1060,40 +1117,7 @@ const VehicleGpsInspector: React.FC<{
   const gps = coordsToLatLon(vehicle.position.x, vehicle.position.y);
 
   return (
-    <div
-      style={{
-        position: 'absolute',
-        bottom: 12,
-        right: 12,
-        background: 'rgba(7, 13, 25, 0.96)',
-        border: '1px solid var(--border-strong)',
-        borderRadius: 10,
-        padding: '11px 13px',
-        width: 280,
-        fontSize: 12,
-        boxShadow: '0 8px 24px rgba(0,0,0,0.55)',
-      }}
-    >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong className="mono" style={{ color: '#f8fafc', fontSize: 13 }}>
-          {vehicle.callsign}
-        </strong>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={`Close ${vehicle.callsign} inspector`}
-          style={{
-            background: 'none',
-            border: 'none',
-            color: 'var(--text-muted)',
-            cursor: 'pointer',
-            fontSize: 16,
-            padding: '2px 6px',
-          }}
-        >
-          ×
-        </button>
-      </div>
+    <InspectorShell title={vehicle.callsign} monoTitle onClose={onClose}>
       <div style={{ color: 'var(--text-muted)', fontSize: 11, marginTop: 2 }}>
         Live GPS: {gps.lat.toFixed(5)}, {gps.lon.toFixed(5)} • Speed {vehicle.speedKmh} km/h
       </div>
@@ -1108,7 +1132,7 @@ const VehicleGpsInspector: React.FC<{
           style={{ justifyContent: 'center', fontSize: 11.5 }}
           onClick={onFocusGoogleMaps}
         >
-          <Globe size={13} />
+          <Globe size={13} aria-hidden="true" />
           Track GPS on Embedded Google Maps
         </button>
         <a
@@ -1125,10 +1149,10 @@ const VehicleGpsInspector: React.FC<{
             textDecoration: 'none',
           }}
         >
-          <ExternalLink size={12} />
+          <ExternalLink size={12} aria-hidden="true" />
           Open GPS Pin in Google Maps
         </a>
       </div>
-    </div>
+    </InspectorShell>
   );
 };

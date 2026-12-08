@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertOctagon,
@@ -28,10 +28,19 @@ export const App: React.FC = () => {
     nonce: number;
   } | null>(null);
   const [actionBanner, setActionBanner] = useState<{ text: string; isError: boolean } | null>(null);
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    };
+  }, []);
 
   if (!state) {
     return (
       <div
+        role="status"
+        aria-live="polite"
         style={{
           minHeight: '100vh',
           display: 'flex',
@@ -42,7 +51,7 @@ export const App: React.FC = () => {
           color: 'var(--text-secondary)',
         }}
       >
-        <Activity size={28} color="#22d3ee" />
+        <Activity size={28} color="#22d3ee" aria-hidden="true" />
         <div style={{ fontSize: 15, fontWeight: 600 }}>
           Connecting to AEGIS-SWARM Command Backend...
         </div>
@@ -51,18 +60,23 @@ export const App: React.FC = () => {
     );
   }
 
+  const showBanner = (text: string, isError: boolean, durationMs: number) => {
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    setActionBanner({ text, isError });
+    bannerTimerRef.current = setTimeout(() => {
+      bannerTimerRef.current = null;
+      setActionBanner(null);
+    }, durationMs);
+  };
+
   const runAction = async (fn: () => Promise<typeof state>, notice?: string) => {
     try {
       const next = await fn();
       setState(next);
-      if (notice) {
-        setActionBanner({ text: notice, isError: false });
-        setTimeout(() => setActionBanner(null), 2600);
-      }
+      if (notice) showBanner(notice, false, 2600);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Action failed';
-      setActionBanner({ text: msg, isError: true });
-      setTimeout(() => setActionBanner(null), 4000);
+      showBanner(msg, true, 4000);
     }
   };
 
@@ -86,6 +100,7 @@ export const App: React.FC = () => {
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <div
+            aria-hidden="true"
             style={{
               width: 38,
               height: 38,
@@ -111,7 +126,7 @@ export const App: React.FC = () => {
                   color: connected ? '#6ee7b7' : '#fda4af',
                 }}
               >
-                {connected ? <Wifi size={11} /> : <WifiOff size={11} />}
+                {connected ? <Wifi size={11} aria-hidden="true" /> : <WifiOff size={11} aria-hidden="true" />}
                 {connected ? 'Live Sync' : 'Reconnecting'}
               </span>
               <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
@@ -148,9 +163,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`btn ${state.running ? 'btn-amber' : 'btn-primary'}`}
+            aria-pressed={state.running}
             onClick={() => runAction(() => swarmApi.toggleRunning(!state.running))}
           >
-            {state.running ? <Pause size={14} /> : <Play size={14} />}
+            {state.running ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
             {state.running ? 'Pause' : 'Play'}
           </button>
 
@@ -160,7 +176,7 @@ export const App: React.FC = () => {
             aria-label="Advance simulation by one step"
             onClick={() => runAction(() => swarmApi.stepOnce())}
           >
-            <SkipForward size={14} />
+            <SkipForward size={14} aria-hidden="true" />
             Next Step
           </button>
 
@@ -208,7 +224,7 @@ export const App: React.FC = () => {
               )
             }
           >
-            <CloudRainWind size={14} />
+            <CloudRainWind size={14} aria-hidden="true" />
             Trigger Flood
           </button>
 
@@ -222,7 +238,7 @@ export const App: React.FC = () => {
               )
             }
           >
-            <RefreshCw size={14} />
+            <RefreshCw size={14} aria-hidden="true" />
             Re-plan Routes
           </button>
         </div>
@@ -230,8 +246,8 @@ export const App: React.FC = () => {
 
       {actionBanner && (
         <div
-          role="status"
-          aria-live="polite"
+          role={actionBanner.isError ? 'alert' : 'status'}
+          aria-live={actionBanner.isError ? 'assertive' : 'polite'}
           style={{
             padding: '8px 13px',
             borderRadius: 8,
@@ -262,42 +278,42 @@ export const App: React.FC = () => {
           value={`${state.metrics.activeOrders}`}
           sub={`${state.metrics.blockedWaitOrders} waiting for safe path`}
           color="#22d3ee"
-          icon={<Activity size={16} color="#22d3ee" />}
+          icon={<Activity size={16} color="#22d3ee" aria-hidden="true" />}
         />
         <KpiCard
           label="Orders Completed"
           value={`${state.metrics.deliveredOrders}/${state.metrics.totalOrders}`}
           sub={`${state.metrics.fulfillmentRatePct}% (${state.metrics.totalUnitsDelivered} units)`}
           color="#10b981"
-          icon={<ShieldCheck size={16} color="#10b981" />}
+          icon={<ShieldCheck size={16} color="#10b981" aria-hidden="true" />}
         />
         <KpiCard
           label="Route Safety Score"
           value={`${state.metrics.avgRouteSafetyScore}%`}
           sub="Average path safety around hazards"
           color="#38bdf8"
-          icon={<Route size={16} color="#38bdf8" />}
+          icon={<Route size={16} color="#38bdf8" aria-hidden="true" />}
         />
         <KpiCard
           label="Auto-Detours"
           value={`${state.metrics.autonomousReroutes}`}
           sub="Mid-trip reroutes around closures"
           color="#a855f7"
-          icon={<RefreshCw size={16} color="#a855f7" />}
+          icon={<RefreshCw size={16} color="#a855f7" aria-hidden="true" />}
         />
         <KpiCard
           label="Blocked Roads"
           value={`${state.metrics.blockedRoadsCount} Blocked`}
           sub={`${state.metrics.degradedRoadsCount} slow / ${state.edges.length} total roads`}
           color={state.metrics.blockedRoadsCount > 0 ? '#f43f5e' : '#10b981'}
-          icon={<AlertOctagon size={16} color="#f43f5e" />}
+          icon={<AlertOctagon size={16} color="#f43f5e" aria-hidden="true" />}
         />
         <KpiCard
           label="Vehicles Moving"
           value={`${state.metrics.activeFleetCount}/${state.vehicles.length}`}
           sub="Trucks, MedEvac, 4x4 & Drone"
           color="#f59e0b"
-          icon={<Truck size={16} color="#f59e0b" />}
+          icon={<Truck size={16} color="#f59e0b" aria-hidden="true" />}
         />
       </section>
 
@@ -351,13 +367,13 @@ export const App: React.FC = () => {
   );
 };
 
-const KpiCard: React.FC<{
+const KpiCard = React.memo<{
   label: string;
   value: string;
   sub: string;
   color: string;
   icon: React.ReactNode;
-}> = ({ label, value, sub, color, icon }) => (
+}>(({ label, value, sub, color, icon }) => (
   <div className="panel" style={{ padding: '11px 13px', display: 'flex', flexDirection: 'column', gap: 4 }}>
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
       <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase' }}>
@@ -370,6 +386,6 @@ const KpiCard: React.FC<{
     </div>
     <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{sub}</div>
   </div>
-);
+));
 
 export default App;

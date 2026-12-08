@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { SwarmSimulation } from '../engine/simulation';
+import type { SwarmSimulation } from '../engine/simulation';
 import type {
   CopilotResponse,
   HazardSeverity,
@@ -13,8 +13,7 @@ import type {
 type StateListener = (state: SimulationState) => void;
 
 let localSim: SwarmSimulation | null = null;
-let localTicker: ReturnType<typeof setInterval> | null = null;
-let localAccMs = 0;
+let localTimer: ReturnType<typeof setTimeout> | null = null;
 const localListeners = new Set<StateListener>();
 
 function notifyLocalListeners(state: SimulationState) {
@@ -23,21 +22,27 @@ function notifyLocalListeners(state: SimulationState) {
   }
 }
 
-function ensureLocalSimulation(): SwarmSimulation {
+function scheduleLocalTick() {
+  if (localTimer) {
+    clearTimeout(localTimer);
+    localTimer = null;
+  }
+  if (!localSim || !localSim.isRunning() || typeof window === 'undefined') return;
+  const delayMs = Math.round(1100 / localSim.getSpeedMultiplier());
+  localTimer = setTimeout(() => {
+    localTimer = null;
+    if (!localSim || !localSim.isRunning()) return;
+    notifyLocalListeners(localSim.step());
+    scheduleLocalTick();
+  }, delayMs);
+}
+
+async function ensureLocalSimulation(): Promise<SwarmSimulation> {
   if (!localSim) {
-    localSim = new SwarmSimulation('coastal_monsoon');
+    const { SwarmSimulation: SimClass } = await import('../engine/simulation');
+    localSim = new SimClass('coastal_monsoon');
   }
-  if (!localTicker && typeof window !== 'undefined') {
-    localTicker = setInterval(() => {
-      if (!localSim || !localSim.isRunning()) return;
-      const stepMs = 1100 / localSim.getSpeedMultiplier();
-      localAccMs += 150;
-      if (localAccMs >= stepMs) {
-        localAccMs = 0;
-        notifyLocalListeners(localSim.step());
-      }
-    }, 150);
-  }
+  scheduleLocalTick();
   return localSim;
 }
 
@@ -58,9 +63,24 @@ async function postJson<T = SimulationState>(url: string, body?: unknown): Promi
   return (await res.json()) as T;
 }
 
+async function runAction(
+  localAction: (sim: SwarmSimulation) => SimulationState,
+  remoteUrl: string,
+  remoteBody?: unknown
+): Promise<SimulationState> {
+  if (isLocalMode()) {
+    const sim = await ensureLocalSimulation();
+    const next = localAction(sim);
+    scheduleLocalTick();
+    notifyLocalListeners(next);
+    return next;
+  }
+  return postJson(remoteUrl, remoteBody);
+}
+
 export const swarmApi = {
   getState: async (): Promise<SimulationState> => {
-    if (isLocalMode()) return ensureLocalSimulation().getState();
+    if (isLocalMode()) return (await ensureLocalSimulation()).getState();
     const res = await fetch('/api/state');
     const contentType = res.headers.get('content-type') ?? '';
     if (!res.ok || !contentType.includes('application/json')) {
@@ -68,102 +88,52 @@ export const swarmApi = {
     }
     return (await res.json()) as SimulationState;
   },
-  toggleRunning: async (running?: boolean): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const sim = ensureLocalSimulation();
-      const next = sim.setRunning(typeof running === 'boolean' ? running : !sim.isRunning());
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson('/api/sim/toggle', { running });
-  },
-  setSpeed: async (speed: 1 | 2 | 5): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().setSpeed(speed);
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson('/api/sim/speed', { speed });
-  },
-  stepOnce: async (): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().step();
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson('/api/sim/step');
-  },
-  loadScenario: async (scenarioId: ScenarioId): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().loadScenario(scenarioId);
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson('/api/scenario', { scenarioId });
-  },
-  toggleEdgeClosure: async (edgeId: string): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().toggleEdgeClosure(edgeId);
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson(`/api/edge/${edgeId}/toggle`);
-  },
-  injectHazard: async (params: {
+  toggleRunning: (running?: boolean): Promise<SimulationState> =>
+    runAction(
+      (sim) => sim.setRunning(typeof running === 'boolean' ? running : !sim.isRunning()),
+      '/api/sim/toggle',
+      { running }
+    ),
+  setSpeed: (speed: 1 | 2 | 5): Promise<SimulationState> =>
+    runAction((sim) => sim.setSpeed(speed), '/api/sim/speed', { speed }),
+  stepOnce: (): Promise<SimulationState> =>
+    runAction((sim) => sim.step(), '/api/sim/step'),
+  loadScenario: (scenarioId: ScenarioId): Promise<SimulationState> =>
+    runAction((sim) => sim.loadScenario(scenarioId), '/api/scenario', { scenarioId }),
+  toggleEdgeClosure: (edgeId: string): Promise<SimulationState> =>
+    runAction((sim) => sim.toggleEdgeClosure(edgeId), `/api/edge/${encodeURIComponent(edgeId)}/toggle`),
+  injectHazard: (params: {
     x?: number;
     y?: number;
     type?: HazardType;
     severity?: HazardSeverity;
-  }): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().injectHazard(params);
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson('/api/hazard', params);
-  },
-  createOrder: async (params: {
+  }): Promise<SimulationState> =>
+    runAction((sim) => sim.injectHazard(params), '/api/hazard', params),
+  createOrder: (params: {
     targetNodeId: string;
     supplyType: SupplyType;
     quantity: number;
     priority: OrderPriority;
-  }): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().createReliefOrder(params);
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson('/api/order', params);
-  },
-  toggleVehicleFault: async (vehicleId: string): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().toggleVehicleFault(vehicleId);
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson(`/api/vehicle/${vehicleId}/fault`);
-  },
-  restockDepot: async (depotId: string): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().restockDepot(depotId);
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson(`/api/depot/${depotId}/restock`);
-  },
-  forceReoptimize: async (): Promise<SimulationState> => {
-    if (isLocalMode()) {
-      const next = ensureLocalSimulation().forceReoptimize();
-      notifyLocalListeners(next);
-      return next;
-    }
-    return postJson('/api/reoptimize');
-  },
+  }): Promise<SimulationState> =>
+    runAction((sim) => sim.createReliefOrder(params), '/api/order', params),
+  toggleVehicleFault: (vehicleId: string): Promise<SimulationState> =>
+    runAction(
+      (sim) => sim.toggleVehicleFault(vehicleId),
+      `/api/vehicle/${encodeURIComponent(vehicleId)}/fault`
+    ),
+  restockDepot: (depotId: string): Promise<SimulationState> =>
+    runAction(
+      (sim) => sim.restockDepot(depotId),
+      `/api/depot/${encodeURIComponent(depotId)}/restock`
+    ),
+  forceReoptimize: (): Promise<SimulationState> =>
+    runAction((sim) => sim.forceReoptimize(), '/api/reoptimize'),
   queryCopilot: async (
     prompt: string
   ): Promise<{ reply: CopilotResponse; state: SimulationState }> => {
     if (isLocalMode()) {
-      const res = await ensureLocalSimulation().queryCopilot(prompt);
+      const sim = await ensureLocalSimulation();
+      const res = await sim.queryCopilot(prompt);
       notifyLocalListeners(res.state);
       return res;
     }
@@ -185,15 +155,21 @@ export function useSwarmStream() {
     let fallbackPoll: ReturnType<typeof setInterval> | null = null;
     let wsConnected = false;
 
-    const activateBrowserSwarm = () => {
-      if (!active) return;
-      const sim = ensureLocalSimulation();
-      localListeners.add((next) => {
-        if (active) setState(next);
-      });
-      setState(sim.getState());
-      setConnected(true);
-      setError(null);
+    const activateBrowserSwarm = async () => {
+      try {
+        const sim = await ensureLocalSimulation();
+        if (!active) return;
+        localListeners.add((next) => {
+          if (active) setState(next);
+        });
+        setState(sim.getState());
+        setConnected(true);
+        setError(null);
+      } catch (err) {
+        if (active) {
+          setError(err instanceof Error ? err.message : 'Unable to start simulation');
+        }
+      }
     };
 
     const connectWs = () => {
@@ -239,7 +215,6 @@ export function useSwarmStream() {
       };
     };
 
-    // Detect backend server first; if static hosting (e.g. Vercel), run autonomous in-browser swarm
     swarmApi
       .getState()
       .then((initial) => {
@@ -263,7 +238,7 @@ export function useSwarmStream() {
         }, 1800);
       })
       .catch(() => {
-        activateBrowserSwarm();
+        void activateBrowserSwarm();
       });
 
     return () => {

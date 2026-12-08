@@ -21,11 +21,12 @@ ENV PORT=8080
 COPY package*.json ./
 RUN npm ci --omit=dev
 
-COPY --from=builder /app/dist ./dist
-COPY server ./server
-COPY src/engine ./src/engine
-COPY src/shared ./src/shared
-COPY tsconfig.json ./
+COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --chown=node:node server ./server
+COPY --chown=node:node src/engine ./src/engine
+COPY --chown=node:node src/shared ./src/shared
+COPY --chown=node:node tsconfig.json ./
 
+USER node
 EXPOSE 8080
 CMD ["node", "./node_modules/tsx/dist/cli.mjs", "server/index.ts"]

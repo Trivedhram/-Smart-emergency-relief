@@ -18,21 +18,12 @@ export type RoadStatus = 'OPEN' | 'DEGRADED' | 'BLOCKED';
 
 export type VehicleType = 'heavy_truck' | 'medevac_van' | 'all_terrain_4x4' | 'cargo_drone';
 
-export type VehicleStatus =
-  | 'IDLE'
-  | 'LOADING'
-  | 'EN_ROUTE'
-  | 'REROUTING'
-  | 'DELIVERING'
-  | 'RETURNING'
-  | 'DISABLED';
+export type VehicleStatus = 'IDLE' | 'EN_ROUTE' | 'REROUTING' | 'DISABLED';
 
 export type OrderPriority = 'CRITICAL' | 'HIGH' | 'MEDIUM';
 
 export type OrderStatus =
   | 'PENDING'
-  | 'NEGOTIATING'
-  | 'DISPATCHED'
   | 'IN_TRANSIT'
   | 'REROUTING'
   | 'DELIVERED'
@@ -82,7 +73,6 @@ export interface MapNode {
   populationAffected?: number;
   inventory?: SupplyInventory;
   maxCapacity?: SupplyInventory;
-  demandProfile?: Partial<SupplyInventory>;
   operational: boolean;
 }
 
@@ -187,8 +177,6 @@ export interface TelemetryPoint {
   tick: number;
   fulfillmentPct: number;
   avgSafetyScore: number;
-  activeHazards: number;
-  inTransitVehicles: number;
   blockedRoadsPct: number;
 }
 

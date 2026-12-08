@@ -1,5 +1,5 @@
-import type { MapNode, RoadEdge, Vehicle } from '../shared/types.ts';
-import { euclideanDistance } from './geometry.ts';
+import type { MapNode, RoadEdge, Vehicle, WeatherHazard } from '../shared/types.ts';
+import { euclideanDistance, pointToSegmentDistance } from './geometry.ts';
 
 export interface PathResult {
   reachable: boolean;
@@ -12,19 +12,123 @@ export interface PathResult {
   usesAirCorridor: boolean;
 }
 
-interface AdjacencyEntry {
+export interface AdjacencyEntry {
   neighborId: string;
   edge: RoadEdge;
 }
 
+export interface GraphIndex {
+  nodeMap: Map<string, MapNode>;
+  adj: Map<string, AdjacencyEntry[]>;
+}
+
 const KM_PER_TICK_AT_60KMH = 2.4; // 1 tick ~ 2.4 minutes simulated time
+
+const UNREACHABLE_RESULT: PathResult = {
+  reachable: false,
+  nodeIds: [],
+  edgeIds: [],
+  totalDistanceKm: Infinity,
+  estimatedTicks: Infinity,
+  safetyScore: 0,
+  avgRisk: 1,
+  usesAirCorridor: false,
+};
+
+/**
+ * Computes weather-adjusted ground speed along an edge for a given vehicle.
+ * Shared between A* ETA estimation and live Fleet Telemetry advancement.
+ */
+export function computeEffectiveEdgeSpeedKmh(
+  edge: Pick<RoadEdge, 'status' | 'hazardRisk' | 'baseSpeedKmh'>,
+  vehicle: Pick<Vehicle, 'speedKmh' | 'allTerrainCapable'>
+): number {
+  const weatherMultiplier =
+    edge.status === 'DEGRADED'
+      ? vehicle.allTerrainCapable
+        ? 0.85
+        : 0.58
+      : 1.0 - edge.hazardRisk * 0.22;
+  return Math.max(20, Math.min(vehicle.speedKmh, edge.baseSpeedKmh) * weatherMultiplier);
+}
+
+/**
+ * Builds an undirected adjacency index across all road edges once per evaluation cycle.
+ */
+export function buildGraphIndex(nodes: MapNode[], edges: RoadEdge[]): GraphIndex {
+  const nodeMap = new Map<string, MapNode>();
+  const adj = new Map<string, AdjacencyEntry[]>();
+  for (const n of nodes) {
+    nodeMap.set(n.id, n);
+    adj.set(n.id, []);
+  }
+  for (const e of edges) {
+    adj.get(e.from)?.push({ neighborId: e.to, edge: e });
+    adj.get(e.to)?.push({ neighborId: e.from, edge: e });
+  }
+  return { nodeMap, adj };
+}
+
+class MinHeap {
+  private items: Array<{ id: string; f: number }> = [];
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  push(id: string, f: number): void {
+    this.items.push({ id, f });
+    this.bubbleUp(this.items.length - 1);
+  }
+
+  pop(): { id: string; f: number } | undefined {
+    if (this.items.length === 0) return undefined;
+    const top = this.items[0];
+    const last = this.items.pop()!;
+    if (this.items.length > 0) {
+      this.items[0] = last;
+      this.sinkDown(0);
+    }
+    return top;
+  }
+
+  private bubbleUp(idx: number): void {
+    const item = this.items[idx];
+    while (idx > 0) {
+      const parentIdx = (idx - 1) >> 1;
+      const parent = this.items[parentIdx];
+      if (item.f >= parent.f) break;
+      this.items[idx] = parent;
+      idx = parentIdx;
+    }
+    this.items[idx] = item;
+  }
+
+  private sinkDown(idx: number): void {
+    const len = this.items.length;
+    const item = this.items[idx];
+    while (true) {
+      const left = idx * 2 + 1;
+      const right = left + 1;
+      let smallest = idx;
+      if (left < len && this.items[left].f < this.items[smallest].f) smallest = left;
+      if (right < len && this.items[right].f < this.items[smallest].f) smallest = right;
+      if (smallest === idx) break;
+      this.items[idx] = this.items[smallest];
+      idx = smallest;
+    }
+    this.items[idx] = item;
+  }
+}
 
 export function computeSafeRoute(
   startNodeId: string,
   goalNodeId: string,
   nodes: MapNode[],
   edges: RoadEdge[],
-  vehicle: Pick<Vehicle, 'speedKmh' | 'allTerrainCapable' | 'airCapable'>
+  vehicle: Pick<Vehicle, 'speedKmh' | 'allTerrainCapable' | 'airCapable'>,
+  graphIndex?: GraphIndex,
+  hazards?: WeatherHazard[]
 ): PathResult {
   if (startNodeId === goalNodeId) {
     return {
@@ -39,28 +143,32 @@ export function computeSafeRoute(
     };
   }
 
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const index = graphIndex ?? buildGraphIndex(nodes, edges);
+  const { nodeMap, adj } = index;
   const startNode = nodeMap.get(startNodeId);
   const goalNode = nodeMap.get(goalNodeId);
 
   if (!startNode || !goalNode) {
-    return {
-      reachable: false,
-      nodeIds: [],
-      edgeIds: [],
-      totalDistanceKm: Infinity,
-      estimatedTicks: Infinity,
-      safetyScore: 0,
-      avgRisk: 1,
-      usesAirCorridor: false,
-    };
+    return UNREACHABLE_RESULT;
   }
 
-  // Air-capable drones can fly a direct corridor over flooded/blocked infrastructure
+  // Air-capable drones fly direct corridors over flooded/blocked roads;
+  // only severe cyclone cells degrade aerial safety score.
   if (vehicle.airCapable) {
     const pixelDist = euclideanDistance(startNode.coords, goalNode.coords);
     const airKm = Math.max(8, Math.round(pixelDist * 0.11));
-    const speedFactor = vehicle.speedKmh / 60;
+    let stormRisk = 0.06;
+    if (hazards && hazards.length > 0) {
+      for (const h of hazards) {
+        if (h.type !== 'CYCLONE_CELL') continue;
+        const d = pointToSegmentDistance({ x: h.x, y: h.y }, startNode.coords, goalNode.coords);
+        if (d < h.radius) {
+          const proximity = 1 - d / h.radius;
+          stormRisk = Math.max(stormRisk, Math.min(0.55, proximity * h.intensity * 0.6));
+        }
+      }
+    }
+    const speedFactor = (vehicle.speedKmh * (1 - stormRisk * 0.25)) / 60;
     const ticks = Math.max(2, Math.ceil(airKm / (KM_PER_TICK_AT_60KMH * speedFactor)));
     return {
       reachable: true,
@@ -68,44 +176,26 @@ export function computeSafeRoute(
       edgeIds: [`AIR:${startNodeId}->${goalNodeId}`],
       totalDistanceKm: airKm,
       estimatedTicks: ticks,
-      safetyScore: 94,
-      avgRisk: 0.06,
+      safetyScore: Math.max(40, Math.round((1 - stormRisk) * 100)),
+      avgRisk: Math.round(stormRisk * 100) / 100,
       usesAirCorridor: true,
     };
   }
 
-  // Build undirected adjacency list
-  const adj = new Map<string, AdjacencyEntry[]>();
-  for (const n of nodes) adj.set(n.id, []);
-  for (const e of edges) {
-    if (e.status === 'BLOCKED' || e.manualClosure) continue;
-    adj.get(e.from)?.push({ neighborId: e.to, edge: e });
-    adj.get(e.to)?.push({ neighborId: e.from, edge: e });
-  }
-
-  // Risk-weighted A* search
+  // Risk-weighted A* search backed by binary min-heap
   const gScore = new Map<string, number>([[startNodeId, 0]]);
-  const fScore = new Map<string, number>([
-    [startNodeId, euclideanDistance(startNode.coords, goalNode.coords) * 0.09],
-  ]);
   const cameFromNode = new Map<string, string>();
   const cameFromEdge = new Map<string, RoadEdge>();
-  const openSet = new Set<string>([startNodeId]);
   const closedSet = new Set<string>();
+  const openHeap = new MinHeap();
+  openHeap.push(startNodeId, euclideanDistance(startNode.coords, goalNode.coords) * 0.09);
 
-  while (openSet.size > 0) {
-    let current = '';
-    let bestF = Infinity;
-    for (const id of openSet) {
-      const f = fScore.get(id) ?? Infinity;
-      if (f < bestF) {
-        bestF = f;
-        current = id;
-      }
-    }
+  while (openHeap.size > 0) {
+    const popped = openHeap.pop()!;
+    const current = popped.id;
+    if (closedSet.has(current)) continue;
 
     if (current === goalNodeId) {
-      // Reconstruct path
       const nodeIds: string[] = [current];
       const edgeIds: string[] = [];
       let totalDistanceKm = 0;
@@ -121,16 +211,7 @@ export function computeSafeRoute(
         totalDistanceKm += edge.distanceKm;
         weightedRiskSum += edge.hazardRisk * edge.distanceKm;
 
-        const weatherPenalty =
-          edge.status === 'DEGRADED'
-            ? vehicle.allTerrainCapable
-              ? 0.85
-              : 0.58
-            : 1.0 - edge.hazardRisk * 0.25;
-        const effectiveSpeed = Math.max(
-          18,
-          Math.min(vehicle.speedKmh, edge.baseSpeedKmh) * weatherPenalty
-        );
+        const effectiveSpeed = computeEffectiveEdgeSpeedKmh(edge, vehicle);
         totalTimeTicks += edge.distanceKm / (KM_PER_TICK_AT_60KMH * (effectiveSpeed / 60));
         cursor = prev;
       }
@@ -150,13 +231,13 @@ export function computeSafeRoute(
       };
     }
 
-    openSet.delete(current);
     closedSet.add(current);
+    const currentG = gScore.get(current) ?? Infinity;
 
     for (const { neighborId, edge } of adj.get(current) ?? []) {
       if (closedSet.has(neighborId)) continue;
+      if (edge.status === 'BLOCKED' || edge.manualClosure) continue;
 
-      // Cost combines distance, hazard risk penalty, and road degradation penalty
       const riskMultiplier = vehicle.allTerrainCapable
         ? 1 + edge.hazardRisk * 1.4
         : 1 + edge.hazardRisk * 3.8;
@@ -164,7 +245,7 @@ export function computeSafeRoute(
         edge.status === 'DEGRADED' ? (vehicle.allTerrainCapable ? 1.2 : 1.85) : 1.0;
 
       const edgeCost = edge.distanceKm * riskMultiplier * statusPenalty;
-      const tentativeG = (gScore.get(current) ?? Infinity) + edgeCost;
+      const tentativeG = currentG + edgeCost;
 
       if (tentativeG < (gScore.get(neighborId) ?? Infinity)) {
         cameFromNode.set(neighborId, current);
@@ -173,20 +254,10 @@ export function computeSafeRoute(
 
         const nCoords = nodeMap.get(neighborId)!.coords;
         const heuristic = euclideanDistance(nCoords, goalNode.coords) * 0.09;
-        fScore.set(neighborId, tentativeG + heuristic);
-        openSet.add(neighborId);
+        openHeap.push(neighborId, tentativeG + heuristic);
       }
     }
   }
 
-  return {
-    reachable: false,
-    nodeIds: [],
-    edgeIds: [],
-    totalDistanceKm: Infinity,
-    estimatedTicks: Infinity,
-    safetyScore: 0,
-    avgRisk: 1,
-    usesAirCorridor: false,
-  };
+  return UNREACHABLE_RESULT;
 }

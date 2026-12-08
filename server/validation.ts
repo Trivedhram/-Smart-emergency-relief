@@ -45,7 +45,7 @@ export function validateOrderPayload(body: unknown): {
     rationale?: string;
   };
 } | { ok: false; error: string } {
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { ok: false, error: 'Request body must be a JSON object.' };
   }
   const b = body as Record<string, unknown>;
@@ -92,7 +92,7 @@ export function validateHazardPayload(body: unknown): {
     name?: string;
   };
 } | { ok: false; error: string } {
-  if (body !== undefined && (typeof body !== 'object' || body === null)) {
+  if (body !== undefined && (typeof body !== 'object' || body === null || Array.isArray(body))) {
     return { ok: false, error: 'Request body must be a JSON object.' };
   }
   const b = (body ?? {}) as Record<string, unknown>;

@@ -16,37 +16,32 @@ interface SwarmTopologyPanelProps {
 
 const AGENT_META: Record<
   AgentId,
-  { short: string; color: string; plainRole: string; icon: React.ReactNode }
+  { short: string; color: string; icon: React.ReactNode }
 > = {
   'weather-sentinel': {
     short: 'Weather Agent',
     color: '#38bdf8',
-    plainRole: 'Watches storms & floods and blocks unsafe roads',
-    icon: <CloudLightning size={15} />,
+    icon: <CloudLightning size={15} aria-hidden="true" />,
   },
   'fleet-monitor': {
     short: 'Fleet Agent',
     color: '#22d3ee',
-    plainRole: 'Tracks trucks & drones and spots roadblocks ahead',
-    icon: <Truck size={15} />,
+    icon: <Truck size={15} aria-hidden="true" />,
   },
   'inventory-scout': {
     short: 'Supply Agent',
     color: '#10b981',
-    plainRole: 'Finds warehouses with available emergency stock',
-    icon: <PackageSearch size={15} />,
+    icon: <PackageSearch size={15} aria-hidden="true" />,
   },
   'route-pathfinder': {
     short: 'Routing Agent',
     color: '#a855f7',
-    plainRole: 'Finds the safest path around flooded bridges',
-    icon: <Navigation size={15} />,
+    icon: <Navigation size={15} aria-hidden="true" />,
   },
   'logistics-coordinator': {
     short: 'Lead Coordinator',
     color: '#f59e0b',
-    plainRole: 'Prioritizes urgent SOS requests & assigns vehicles',
-    icon: <Bot size={15} />,
+    icon: <Bot size={15} aria-hidden="true" />,
   },
 };
 
@@ -92,8 +87,10 @@ export const SwarmTopologyPanel: React.FC<SwarmTopologyPanelProps> = ({ state })
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Activity size={16} color="#22d3ee" />
-            <span style={{ fontSize: 13.5, fontWeight: 700 }}>AI Agent Team (5 Specialists)</span>
+            <Activity size={16} color="#22d3ee" aria-hidden="true" />
+            <h2 style={{ margin: 0, fontSize: 13.5, fontWeight: 700 }}>
+              AI Agent Team (5 Specialists)
+            </h2>
           </div>
           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
             Click to filter chat
@@ -181,8 +178,10 @@ export const SwarmTopologyPanel: React.FC<SwarmTopologyPanelProps> = ({ state })
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Radio size={16} color="#10b981" />
-            <span style={{ fontSize: 13.5, fontWeight: 700 }}>Live AI Team Decisions</span>
+            <Radio size={16} color="#10b981" aria-hidden="true" />
+            <h2 style={{ margin: 0, fontSize: 13.5, fontWeight: 700 }}>
+              Live AI Team Decisions
+            </h2>
           </div>
           <div role="group" aria-label="Filter messages by agent" style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
             <button

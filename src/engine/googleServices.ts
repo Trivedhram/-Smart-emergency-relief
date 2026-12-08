@@ -5,8 +5,10 @@ import type { MapNode } from '../shared/types.ts';
  * into real-world WGS84 latitude/longitude coordinates.
  */
 export function coordsToLatLon(x: number, y: number): { lat: number; lon: number } {
-  const lat = 29.92 - (y / 640) * 0.34;
-  const lon = -95.70 + (x / 1000) * 0.80;
+  const safeX = Number.isFinite(x) ? Math.max(0, Math.min(1000, x)) : 500;
+  const safeY = Number.isFinite(y) ? Math.max(0, Math.min(640, y)) : 320;
+  const lat = 29.92 - (safeY / 640) * 0.34;
+  const lon = -95.70 + (safeX / 1000) * 0.80;
   return {
     lat: Math.round(lat * 100000) / 100000,
     lon: Math.round(lon * 100000) / 100000,
@@ -26,7 +28,9 @@ export function buildGoogleMapsNodeUrl(node: Pick<MapNode, 'coords'>): string {
  * Generates a Google Maps location deep-link for arbitrary WGS84 coordinates.
  */
 export function buildGoogleMapsPointUrl(lat: number, lon: number): string {
-  return `https://www.google.com/maps/search/?api=1&query=${lat.toFixed(5)},${lon.toFixed(5)}`;
+  const safeLat = Number.isFinite(lat) ? lat : 29.75;
+  const safeLon = Number.isFinite(lon) ? lon : -95.3;
+  return `https://www.google.com/maps/search/?api=1&query=${safeLat.toFixed(5)},${safeLon.toFixed(5)}`;
 }
 
 /**
@@ -47,7 +51,10 @@ export function buildGoogleMapsRouteUrl(
  * Generates an embedded Google Maps URL centered on a coordinate (no API key required).
  */
 export function buildGoogleMapsEmbedUrl(lat: number, lon: number, zoom = 11): string {
-  return `https://maps.google.com/maps?q=${lat.toFixed(5)},${lon.toFixed(5)}&z=${zoom}&output=embed`;
+  const safeLat = Number.isFinite(lat) ? lat : 29.75;
+  const safeLon = Number.isFinite(lon) ? lon : -95.3;
+  const safeZoom = Number.isFinite(zoom) ? Math.max(1, Math.min(20, Math.round(zoom))) : 11;
+  return `https://maps.google.com/maps?q=${safeLat.toFixed(5)},${safeLon.toFixed(5)}&z=${safeZoom}&output=embed`;
 }
 
 /**

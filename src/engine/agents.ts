@@ -12,13 +12,19 @@ import type {
   Vehicle,
   WeatherHazard,
 } from '../shared/types.ts';
+import { SUPPLY_LABELS } from '../shared/constants.ts';
 import {
   euclideanDistance,
   getEdgePolyline,
   interpolatePolyline,
   pointToEdgeDistance,
 } from './geometry.ts';
-import { computeSafeRoute } from './pathfinder.ts';
+import {
+  computeEffectiveEdgeSpeedKmh,
+  computeSafeRoute,
+  type GraphIndex,
+  type PathResult,
+} from './pathfinder.ts';
 
 export interface AgentContext {
   tick: number;
@@ -29,6 +35,10 @@ export interface AgentContext {
   vehicles: Vehicle[];
   orders: ReliefOrder[];
   agents: Map<AgentId, AgentStatus>;
+  nodeMap: Map<string, MapNode>;
+  edgeMap: Map<string, RoadEdge>;
+  orderMap: Map<string, ReliefOrder>;
+  graphIndex: GraphIndex;
   emitMessage: (msg: Omit<AgentMessage, 'id' | 'tick' | 'timestamp'>) => void;
   incrementReroutes: () => void;
 }
@@ -37,14 +47,6 @@ const PRIORITY_WEIGHT: Record<OrderPriority, number> = {
   CRITICAL: 3,
   HIGH: 2,
   MEDIUM: 1,
-};
-
-const SUPPLY_LABELS: Record<SupplyType, string> = {
-  medical_kits: 'Medical Kits',
-  potable_water: 'Potable Water',
-  food_rations: 'Food Rations',
-  generators: 'Generators',
-  shelter_kits: 'Shelter Kits',
 };
 
 function setAgentActivity(
@@ -81,10 +83,7 @@ function broadcastAgentMessage(
  * Advects dynamic weather hazards, recomputes edge flood/storm risk,
  * transitions road status (OPEN / DEGRADED / BLOCKED), and alerts the swarm.
  */
-export function runWeatherSentinelAgent(ctx: AgentContext): Set<string> {
-  const compromisedEdgeIds = new Set<string>();
-  const nodeMap = new Map(ctx.nodes.map((n) => [n.id, n]));
-
+export function runWeatherSentinelAgent(ctx: AgentContext): void {
   // Advect dynamic hazards and retire expired ones
   for (let i = ctx.hazards.length - 1; i >= 0; i--) {
     const h = ctx.hazards[i];
@@ -92,7 +91,6 @@ export function runWeatherSentinelAgent(ctx: AgentContext): Set<string> {
     h.y += h.vy;
     h.ttlTicks -= 1;
 
-    // Keep hazards inside map bounds with soft bounce
     if (h.x < 70 || h.x > 930) h.vx *= -1;
     if (h.y < 70 || h.y > 580) h.vy *= -1;
     h.x = Math.max(60, Math.min(940, h.x));
@@ -106,13 +104,14 @@ export function runWeatherSentinelAgent(ctx: AgentContext): Set<string> {
   let newlyBlocked = 0;
   let newlyDegraded = 0;
   let clearedCount = 0;
+  let activeAlerts = 0;
 
   for (const edge of ctx.edges) {
     const prevStatus: RoadStatus = edge.status;
     if (edge.manualClosure) {
       edge.hazardRisk = 1;
       edge.status = 'BLOCKED';
-      compromisedEdgeIds.add(edge.id);
+      activeAlerts += 1;
       continue;
     }
 
@@ -120,7 +119,7 @@ export function runWeatherSentinelAgent(ctx: AgentContext): Set<string> {
     let driverHazardName = '';
 
     for (const h of ctx.hazards) {
-      const dist = pointToEdgeDistance({ x: h.x, y: h.y }, edge, nodeMap);
+      const dist = pointToEdgeDistance({ x: h.x, y: h.y }, edge, ctx.nodeMap);
       const effectiveReach = h.radius * 1.35;
       if (dist < effectiveReach) {
         const proximityFactor = 1 - dist / effectiveReach;
@@ -137,11 +136,14 @@ export function runWeatherSentinelAgent(ctx: AgentContext): Set<string> {
 
     if (edge.hazardRisk >= 0.72) {
       edge.status = 'BLOCKED';
-      compromisedEdgeIds.add(edge.id);
     } else if (edge.hazardRisk >= 0.34) {
       edge.status = 'DEGRADED';
     } else {
       edge.status = 'OPEN';
+    }
+
+    if (edge.status !== 'OPEN') {
+      activeAlerts += 1;
     }
 
     if (prevStatus !== edge.status) {
@@ -182,7 +184,6 @@ export function runWeatherSentinelAgent(ctx: AgentContext): Set<string> {
     }
   }
 
-  const activeAlerts = ctx.edges.filter((e) => e.status !== 'OPEN').length;
   setAgentActivity(
     ctx,
     'weather-sentinel',
@@ -190,8 +191,6 @@ export function runWeatherSentinelAgent(ctx: AgentContext): Set<string> {
     `Tracking ${ctx.hazards.length} weather cells; ${activeAlerts} road corridors impacted.`,
     newlyBlocked + newlyDegraded + clearedCount
   );
-
-  return compromisedEdgeIds;
 }
 
 /**
@@ -216,7 +215,6 @@ export function findBestSuppliersForOrder(
     const avail = node.inventory[order.supplyType] ?? 0;
     if (avail <= 0) continue;
 
-    // Prefer depots that can fulfill the entire order with safety margin
     const ratio = Math.min(1, avail / Math.max(1, order.quantity));
     const reserveBonus = avail >= order.quantity * 1.4 ? 0.2 : 0;
     candidates.push({
@@ -230,46 +228,38 @@ export function findBestSuppliersForOrder(
 
 export function runInventoryScoutAgent(ctx: AgentContext): void {
   let warnings = 0;
+  let totalDepots = 0;
+  const doReplenish = ctx.tick > 0 && ctx.tick % 12 === 0;
+  const doStockAudit = ctx.tick % 15 === 0;
 
-  // Periodic trickle replenishment at major regional depots (every 12 ticks)
-  if (ctx.tick > 0 && ctx.tick % 12 === 0) {
-    for (const node of ctx.nodes) {
-      if (node.kind !== 'depot' || !node.inventory || !node.maxCapacity) continue;
-      for (const supply of Object.keys(node.inventory) as SupplyType[]) {
-        const maxCap = node.maxCapacity[supply];
-        const current = node.inventory[supply];
-        if (current < maxCap) {
-          const restock = supply === 'generators' ? 2 : 12;
-          node.inventory[supply] = Math.min(maxCap, current + restock);
-        }
+  for (const node of ctx.nodes) {
+    if (node.kind !== 'depot' || !node.operational) continue;
+    totalDepots += 1;
+    if (!node.inventory || !node.maxCapacity) continue;
+
+    for (const supply of Object.keys(node.inventory) as SupplyType[]) {
+      const cap = node.maxCapacity[supply];
+      if (doReplenish && node.inventory[supply] < cap) {
+        const restock = supply === 'generators' ? 2 : 12;
+        node.inventory[supply] = Math.min(cap, node.inventory[supply] + restock);
+      }
+
+      const cur = node.inventory[supply];
+      if (doStockAudit && cap > 0 && cur / cap < 0.18) {
+        warnings += 1;
+        broadcastAgentMessage(
+          ctx,
+          'inventory-scout',
+          'logistics-coordinator',
+          'STOCK_WARNING',
+          'WARN',
+          `${node.name} low on ${SUPPLY_LABELS[supply]} (${cur}/${cap} units remaining).`,
+          { depotId: node.id, supplyType: supply, remaining: cur, capacity: cap }
+        );
       }
     }
   }
 
-  // Emit periodic stock warning if any depot drops under 18% of capacity
-  if (ctx.tick % 15 === 0) {
-    for (const node of ctx.nodes) {
-      if (node.kind !== 'depot' || !node.inventory || !node.maxCapacity) continue;
-      for (const supply of Object.keys(node.inventory) as SupplyType[]) {
-        const cap = node.maxCapacity[supply];
-        const cur = node.inventory[supply];
-        if (cap > 0 && cur / cap < 0.18) {
-          warnings += 1;
-          broadcastAgentMessage(
-            ctx,
-            'inventory-scout',
-            'logistics-coordinator',
-            'STOCK_WARNING',
-            'WARN',
-            `${node.name} low on ${SUPPLY_LABELS[supply]} (${cur}/${cap} units remaining).`,
-            { depotId: node.id, supplyType: supply, remaining: cur, capacity: cap }
-          );
-        }
-      }
-    }
-  }
-
-  const totalDepots = ctx.nodes.filter((n) => n.kind === 'depot' && n.operational).length;
   setAgentActivity(
     ctx,
     'inventory-scout',
@@ -280,25 +270,66 @@ export function runInventoryScoutAgent(ctx: AgentContext): void {
 }
 
 /**
+ * Checks whether any active ground vehicle has a blocked corridor ahead and
+ * flags it for immediate rerouting. Shared between periodic telemetry and
+ * synchronous operator actions (road closures / hazard injections).
+ */
+export function flagVehiclesWithBlockedRoutes(ctx: AgentContext): number {
+  let rerouteSignals = 0;
+  for (const veh of ctx.vehicles) {
+    if (veh.status !== 'EN_ROUTE' || veh.airCapable || veh.routeEdgeIds.length <= veh.routeProgressIndex) {
+      continue;
+    }
+    let blockedAhead = false;
+    for (let i = veh.routeProgressIndex; i < veh.routeEdgeIds.length; i++) {
+      const e = ctx.edgeMap.get(veh.routeEdgeIds[i]);
+      if (!e || e.status === 'BLOCKED' || e.manualClosure) {
+        blockedAhead = true;
+        break;
+      }
+    }
+    if (blockedAhead) {
+      veh.status = 'REROUTING';
+      const order = veh.assignedOrderId ? ctx.orderMap.get(veh.assignedOrderId) : undefined;
+      if (order && order.status !== 'DELIVERED') {
+        order.status = 'REROUTING';
+        order.updatedTick = ctx.tick;
+      }
+      rerouteSignals += 1;
+      broadcastAgentMessage(
+        ctx,
+        'fleet-monitor',
+        'route-pathfinder',
+        'REROUTE_ORDER',
+        'CRITICAL',
+        `${veh.callsign} encountered blocked corridor ahead; requesting immediate safe detour.`,
+        { vehicleId: veh.id, orderId: veh.assignedOrderId }
+      );
+    }
+  }
+  return rerouteSignals;
+}
+
+/**
  * 3. Fleet Telemetry & GPS Monitor Agent
  * Moves active vehicles along road/air polylines, detects route hazards ahead,
  * flags reroutes, and completes deliveries on arrival.
  */
 export function runFleetMonitorAgent(ctx: AgentContext): void {
-  const nodeMap = new Map(ctx.nodes.map((n) => [n.id, n]));
-  const edgeMap = new Map(ctx.edges.map((e) => [e.id, e]));
-  const orderMap = new Map(ctx.orders.map((o) => [o.id, o]));
+  const { orderMap } = ctx;
 
+  const rerouteSignals = flagVehiclesWithBlockedRoutes(ctx);
   let activeVehicles = 0;
-  let rerouteSignals = 0;
 
   for (const veh of ctx.vehicles) {
     if (veh.status === 'DISABLED') continue;
 
-    // Gentle refuel when idle at a depot or hub
     if (veh.status === 'IDLE') {
       if (veh.fuelPct < 100) {
-        veh.fuelPct = Math.min(100, veh.fuelPct + 4);
+        const currentNode = veh.currentNodeId ? ctx.nodeMap.get(veh.currentNodeId) : undefined;
+        const refuelRate =
+          currentNode && (currentNode.kind === 'depot' || currentNode.kind === 'hub') ? 8 : 3;
+        veh.fuelPct = Math.min(100, Math.round((veh.fuelPct + refuelRate) * 10) / 10);
       }
       continue;
     }
@@ -306,47 +337,20 @@ export function runFleetMonitorAgent(ctx: AgentContext): void {
     activeVehicles += 1;
     veh.lastUpdatedTick = ctx.tick;
 
-    // Verify remaining edges for ground vehicles before advancing
-    if (!veh.airCapable && veh.routeEdgeIds.length > veh.routeProgressIndex) {
-      const remainingEdges = veh.routeEdgeIds.slice(veh.routeProgressIndex);
-      const blockedAhead = remainingEdges.some((eid) => {
-        const e = edgeMap.get(eid);
-        return !e || e.status === 'BLOCKED' || e.manualClosure;
-      });
-
-      if (blockedAhead) {
-        veh.status = 'REROUTING';
-        const order = veh.assignedOrderId ? orderMap.get(veh.assignedOrderId) : undefined;
-        if (order && order.status !== 'DELIVERED') {
-          order.status = 'REROUTING';
-          order.updatedTick = ctx.tick;
-        }
-        rerouteSignals += 1;
-        broadcastAgentMessage(
-          ctx,
-          'fleet-monitor',
-          'route-pathfinder',
-          'REROUTE_ORDER',
-          'CRITICAL',
-          `${veh.callsign} encountered blocked corridor ahead; requesting immediate safe detour.`,
-          { vehicleId: veh.id, orderId: veh.assignedOrderId }
-        );
-        continue;
-      }
+    if (veh.status === 'REROUTING') {
+      continue;
     }
 
-    // Advance along current edge segment
     if (veh.routeProgressIndex >= veh.routeEdgeIds.length) {
-      // Arrived at destination!
-      finalizeVehicleArrival(ctx, veh, nodeMap, orderMap);
+      finalizeVehicleArrival(ctx, veh, orderMap);
       continue;
     }
 
     const currEdgeId = veh.routeEdgeIds[veh.routeProgressIndex];
     const fromNodeId = veh.routeNodeIds[veh.routeProgressIndex];
     const toNodeId = veh.routeNodeIds[veh.routeProgressIndex + 1];
-    const fromNode = nodeMap.get(fromNodeId);
-    const toNode = nodeMap.get(toNodeId);
+    const fromNode = ctx.nodeMap.get(fromNodeId);
+    const toNode = ctx.nodeMap.get(toNodeId);
 
     if (!fromNode || !toNode) {
       veh.status = 'IDLE';
@@ -357,20 +361,10 @@ export function runFleetMonitorAgent(ctx: AgentContext): void {
     let effectiveSpeedKmh = veh.speedKmh;
 
     if (!currEdgeId.startsWith('AIR:')) {
-      const edge = edgeMap.get(currEdgeId);
+      const edge = ctx.edgeMap.get(currEdgeId);
       if (edge) {
         edgeDistKm = edge.distanceKm;
-
-        const weatherMultiplier =
-          edge.status === 'DEGRADED'
-            ? veh.allTerrainCapable
-              ? 0.85
-              : 0.58
-            : 1.0 - edge.hazardRisk * 0.22;
-        effectiveSpeedKmh = Math.max(
-          20,
-          Math.min(veh.speedKmh, edge.baseSpeedKmh) * weatherMultiplier
-        );
+        effectiveSpeedKmh = computeEffectiveEdgeSpeedKmh(edge, veh);
       }
     }
 
@@ -378,7 +372,20 @@ export function runFleetMonitorAgent(ctx: AgentContext): void {
     const deltaProgress = kmThisTick / Math.max(1, edgeDistKm);
     veh.segmentProgress += deltaProgress;
     veh.distanceTraveledKm = Math.round((veh.distanceTraveledKm + kmThisTick) * 10) / 10;
+
+    const prevFuel = veh.fuelPct;
     veh.fuelPct = Math.max(5, Math.round((veh.fuelPct - 0.35) * 10) / 10);
+    if (prevFuel >= 20 && veh.fuelPct < 20) {
+      broadcastAgentMessage(
+        ctx,
+        'fleet-monitor',
+        'logistics-coordinator',
+        'TELEMETRY_ANOMALY',
+        'WARN',
+        `${veh.callsign} fuel reserve dropped below 20% (${veh.fuelPct}%).`,
+        { vehicleId: veh.id, fuelPct: veh.fuelPct }
+      );
+    }
 
     while (veh.segmentProgress >= 1 && veh.routeProgressIndex < veh.routeEdgeIds.length) {
       veh.segmentProgress -= 1;
@@ -386,29 +393,28 @@ export function runFleetMonitorAgent(ctx: AgentContext): void {
       veh.currentNodeId = veh.routeNodeIds[veh.routeProgressIndex] ?? null;
 
       if (veh.routeProgressIndex >= veh.routeEdgeIds.length) {
-        finalizeVehicleArrival(ctx, veh, nodeMap, orderMap);
+        finalizeVehicleArrival(ctx, veh, orderMap);
         break;
       }
     }
 
-    if (veh.status === 'EN_ROUTE' || veh.status === 'RETURNING') {
+    if (veh.status === 'EN_ROUTE') {
       const nextEdgeId = veh.routeEdgeIds[veh.routeProgressIndex];
       const fId = veh.routeNodeIds[veh.routeProgressIndex];
       const tId = veh.routeNodeIds[veh.routeProgressIndex + 1];
-      const fNode = nodeMap.get(fId);
-      const tNode = nodeMap.get(tId);
+      const fNode = ctx.nodeMap.get(fId);
+      const tNode = ctx.nodeMap.get(tId);
       if (fNode && tNode) {
         let nextPts = [
           { x: fNode.coords.x, y: fNode.coords.y },
           { x: tNode.coords.x, y: tNode.coords.y },
         ];
         if (nextEdgeId && !nextEdgeId.startsWith('AIR:')) {
-          const e = edgeMap.get(nextEdgeId);
-          if (e) nextPts = getEdgePolyline(e, nodeMap, e.from !== fId);
+          const e = ctx.edgeMap.get(nextEdgeId);
+          if (e) nextPts = getEdgePolyline(e, ctx.nodeMap, e.from !== fId);
         }
         veh.position = interpolatePolyline(nextPts, Math.max(0, Math.min(1, veh.segmentProgress)));
       }
-      // Update order ETA
       if (veh.assignedOrderId) {
         const ord = orderMap.get(veh.assignedOrderId);
         if (ord) {
@@ -432,11 +438,10 @@ export function runFleetMonitorAgent(ctx: AgentContext): void {
 function finalizeVehicleArrival(
   ctx: AgentContext,
   veh: Vehicle,
-  nodeMap: Map<string, MapNode>,
   orderMap: Map<string, ReliefOrder>
 ): void {
   const destId = veh.routeNodeIds[veh.routeNodeIds.length - 1] ?? veh.currentNodeId;
-  const destNode = destId ? nodeMap.get(destId) : undefined;
+  const destNode = destId ? ctx.nodeMap.get(destId) : undefined;
   if (destNode) {
     veh.currentNodeId = destNode.id;
     veh.position = { x: destNode.coords.x, y: destNode.coords.y };
@@ -449,7 +454,6 @@ function finalizeVehicleArrival(
       order.etaTicks = 0;
       order.updatedTick = ctx.tick;
 
-      // Credit delivered inventory to shelter/hospital
       if (destNode?.inventory) {
         destNode.inventory[order.supplyType] =
           (destNode.inventory[order.supplyType] ?? 0) + order.quantity;
@@ -477,20 +481,23 @@ function finalizeVehicleArrival(
   veh.status = 'IDLE';
 }
 
-/**
- * 4 & 5. Route Pathfinder + Swarm Logistics Coordinator Agents
- * Handles:
- *  a) Rerouting any vehicle whose corridor became blocked mid-transit.
- *  b) Triaging PENDING / BLOCKED_WAIT orders by priority & matching optimal
- *     (Supplier, Vehicle, SafeRoute) tuple via multi-agent consensus.
- */
-export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
-  const nodeMap = new Map(ctx.nodes.map((n) => [n.id, n]));
-  const orderMap = new Map(ctx.orders.map((o) => [o.id, o]));
+function allocateUniqueSplitId(baseOrderId: string, existingOrders: ReliefOrder[]): string {
+  const rootId = baseOrderId.replace(/-P\d+$/, '');
+  let part = 2;
+  while (existingOrders.some((o) => o.id === `${rootId}-P${part}`)) {
+    part += 1;
+  }
+  return `${rootId}-P${part}`;
+}
 
-  let decisionsThisTick = 0;
+function rerouteCompromisedVehicles(
+  ctx: AgentContext,
+  orderMap: Map<string, ReliefOrder>,
+  routeMemo: Map<string, PathResult>
+): { decisions: number; queries: number } {
+  let decisions = 0;
+  let queries = 0;
 
-  // Step A: Handle mid-transit reroutes flagged by Fleet Monitor
   for (const veh of ctx.vehicles) {
     if (veh.status !== 'REROUTING' || !veh.assignedOrderId) continue;
     const order = orderMap.get(veh.assignedOrderId);
@@ -499,17 +506,24 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
       continue;
     }
 
-    // Recompute from the node the vehicle just passed (or next reachable node)
     const resumeNodeId =
       veh.routeNodeIds[veh.routeProgressIndex] ?? veh.currentNodeId ?? veh.homeDepotId;
 
-    const newRoute = computeSafeRoute(
-      resumeNodeId,
-      order.targetNodeId,
-      ctx.nodes,
-      ctx.edges,
-      veh
-    );
+    const memoKey = `${resumeNodeId}|${order.targetNodeId}|${veh.allTerrainCapable}|${veh.airCapable}|${veh.speedKmh}`;
+    let newRoute = routeMemo.get(memoKey);
+    if (!newRoute) {
+      newRoute = computeSafeRoute(
+        resumeNodeId,
+        order.targetNodeId,
+        ctx.nodes,
+        ctx.edges,
+        veh,
+        ctx.graphIndex,
+        ctx.hazards
+      );
+      routeMemo.set(memoKey, newRoute);
+      queries += 1;
+    }
 
     if (newRoute.reachable) {
       veh.routeNodeIds = newRoute.nodeIds;
@@ -517,7 +531,7 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
       veh.routeProgressIndex = 0;
       veh.segmentProgress = 0;
       veh.currentNodeId = resumeNodeId;
-      const resumeNode = nodeMap.get(resumeNodeId);
+      const resumeNode = ctx.nodeMap.get(resumeNodeId);
       if (resumeNode) {
         veh.position = { x: resumeNode.coords.x, y: resumeNode.coords.y };
       }
@@ -532,7 +546,7 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
       order.rationale = `Autonomous reroute #${order.rerouteCount} via ${newRoute.nodeIds.length}-node detour (safety ${newRoute.safetyScore}%).`;
 
       ctx.incrementReroutes();
-      decisionsThisTick += 1;
+      decisions += 1;
 
       broadcastAgentMessage(
         ctx,
@@ -549,17 +563,30 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
         }
       );
     } else {
-      // Check if an idle air-capable drone can take over or wait for corridor clearance
       const idleDrone = ctx.vehicles.find(
         (v) => v.airCapable && v.status === 'IDLE' && v.id !== veh.id
       );
       if (idleDrone && order.quantity <= idleDrone.maxPayloadUnits * 2) {
-        // Release stalled ground vehicle and reassign to aerial drone
+        // Return unshipped cargo back to assigned supplier before reassigning
+        if (order.assignedSupplierId) {
+          const sup = ctx.nodeMap.get(order.assignedSupplierId);
+          const cargoQty = veh.cargo[order.supplyType] ?? 0;
+          if (sup?.inventory && cargoQty > 0) {
+            const cap = sup.maxCapacity?.[order.supplyType] ?? Infinity;
+            sup.inventory[order.supplyType] = Math.min(
+              cap,
+              (sup.inventory[order.supplyType] ?? 0) + cargoQty
+            );
+          }
+        }
         veh.status = 'IDLE';
+        veh.cargo = {};
         veh.assignedOrderId = null;
         veh.routeNodeIds = [];
         veh.routeEdgeIds = [];
         order.status = 'PENDING';
+        order.assignedSupplierId = null;
+        order.assignedSupplierName = null;
         order.assignedVehicleId = null;
         order.assignedVehicleCallsign = null;
         order.rationale = 'Ground corridors severed; escalating to air-cargo drone dispatch.';
@@ -570,16 +597,41 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
     }
   }
 
-  // Step B: Triage PENDING or BLOCKED_WAIT orders
+  return { decisions, queries };
+}
+
+function dispatchPendingOrders(
+  ctx: AgentContext,
+  routeMemo: Map<string, PathResult>
+): { decisions: number; queries: number } {
+  let decisions = 0;
+  let queries = 0;
+
   const pendingOrders = ctx.orders
     .filter((o) => o.status === 'PENDING' || o.status === 'BLOCKED_WAIT')
     .sort((a, b) => {
       const pDiff = PRIORITY_WEIGHT[b.priority] - PRIORITY_WEIGHT[a.priority];
-      if (pDiff !== 0) return pDiff;
-      return a.createdTick - b.createdTick;
+      return pDiff !== 0 ? pDiff : a.createdTick - b.createdTick;
     });
 
-  let pathfinderComputations = 0;
+  const getCachedRoute = (fromId: string, toId: string, veh: Vehicle): PathResult => {
+    const key = `${fromId}|${toId}|${veh.allTerrainCapable}|${veh.airCapable}|${veh.speedKmh}`;
+    let res = routeMemo.get(key);
+    if (!res) {
+      res = computeSafeRoute(
+        fromId,
+        toId,
+        ctx.nodes,
+        ctx.edges,
+        veh,
+        ctx.graphIndex,
+        ctx.hazards
+      );
+      routeMemo.set(key, res);
+      queries += 1;
+    }
+    return res;
+  };
 
   for (const order of pendingOrders) {
     const idleVehicles = ctx.vehicles.filter((v) => v.status === 'IDLE');
@@ -603,48 +655,46 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
       continue;
     }
 
-    interface DispatchCandidate {
+    let best: {
       supplier: SupplierCandidate;
       vehicle: Vehicle;
-      leg1: ReturnType<typeof computeSafeRoute>;
-      leg2: ReturnType<typeof computeSafeRoute>;
+      leg1: PathResult;
+      leg2: PathResult;
       dispatchQty: number;
       score: number;
-    }
-
-    let best: DispatchCandidate | null = null;
+    } | null = null;
 
     for (const sup of suppliers.slice(0, 3)) {
       for (const veh of idleVehicles) {
         const startNodeId = veh.currentNodeId ?? veh.homeDepotId;
-        const leg1 = computeSafeRoute(startNodeId, sup.node.id, ctx.nodes, ctx.edges, veh);
-        pathfinderComputations += 1;
+        const leg1 = getCachedRoute(startNodeId, sup.node.id, veh);
         if (!leg1.reachable) continue;
 
-        const leg2 = computeSafeRoute(sup.node.id, order.targetNodeId, ctx.nodes, ctx.edges, veh);
-        pathfinderComputations += 1;
+        const leg2 = getCachedRoute(sup.node.id, order.targetNodeId, veh);
         if (!leg2.reachable) continue;
 
         const totalTicks = leg1.estimatedTicks + leg2.estimatedTicks;
+        const totalDistKm = Math.max(1, leg1.totalDistanceKm) + Math.max(1, leg2.totalDistanceKm);
         const avgSafety =
           leg1.totalDistanceKm + leg2.totalDistanceKm > 0
             ? (leg1.safetyScore * Math.max(1, leg1.totalDistanceKm) +
                 leg2.safetyScore * Math.max(1, leg2.totalDistanceKm)) /
-              (Math.max(1, leg1.totalDistanceKm) + Math.max(1, leg2.totalDistanceKm))
+              totalDistKm
             : leg2.safetyScore;
 
         const dispatchQty = Math.min(order.quantity, sup.availableQty, veh.maxPayloadUnits);
         const coverageRatio = dispatchQty / Math.max(1, order.quantity);
-
-        // Multi-criteria consensus utility score: prioritize single-trip payload coverage & safety
         const droneBonus =
           veh.airCapable && leg2.usesAirCorridor && order.quantity <= veh.maxPayloadUnits ? 8 : 0;
+        const fuelPenalty = veh.fuelPct < 25 ? -12 : 0;
+
         const score =
           coverageRatio * 65 +
           (avgSafety / 100) * 35 +
           sup.adequacyScore * 15 -
           totalTicks * 1.1 +
-          droneBonus;
+          droneBonus +
+          fuelPenalty;
 
         if (!best || score > best.score) {
           best = { supplier: sup, vehicle: veh, leg1, leg2, dispatchQty, score };
@@ -661,35 +711,29 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
       continue;
     }
 
-    // Reserve inventory & handle partial split if order quantity exceeds vehicle capacity
     const supInv = best.supplier.node.inventory!;
     const shippedQty = best.dispatchQty;
     supInv[order.supplyType] = Math.max(0, supInv[order.supplyType] - shippedQty);
 
     if (shippedQty < order.quantity) {
-      // Spawn a follow-up remainder order automatically!
       const remainderQty = order.quantity - shippedQty;
-      const splitId = `${order.id}-B`;
-      const alreadyExists = ctx.orders.some((o) => o.id === splitId);
-      if (!alreadyExists && remainderQty > 0) {
-        ctx.orders.push({
-          ...order,
-          id: splitId,
-          quantity: remainderQty,
-          status: 'PENDING',
-          createdTick: ctx.tick,
-          updatedTick: ctx.tick,
-          assignedSupplierId: null,
-          assignedSupplierName: null,
-          assignedVehicleId: null,
-          assignedVehicleCallsign: null,
-          rationale: `Auto-split remainder (${remainderQty} units) queued for parallel swarm dispatch.`,
-        });
-      }
+      const splitId = allocateUniqueSplitId(order.id, ctx.orders);
+      ctx.orders.push({
+        ...order,
+        id: splitId,
+        quantity: remainderQty,
+        status: 'PENDING',
+        createdTick: ctx.tick,
+        updatedTick: ctx.tick,
+        assignedSupplierId: null,
+        assignedSupplierName: null,
+        assignedVehicleId: null,
+        assignedVehicleCallsign: null,
+        rationale: `Auto-split remainder (${remainderQty} units) queued for parallel swarm dispatch.`,
+      });
       order.quantity = shippedQty;
     }
 
-    // Concatenate leg1 + leg2 cleanly
     const combinedNodes =
       best.leg1.nodeIds.length > 1
         ? [...best.leg1.nodeIds, ...best.leg2.nodeIds.slice(1)]
@@ -723,7 +767,7 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
     order.updatedTick = ctx.tick;
     order.rationale = `Swarm consensus: ${best.supplier.node.name} -> ${best.vehicle.callsign} (${totalDist} km, safety ${combinedSafety}%${best.leg2.usesAirCorridor ? ', aerial corridor' : ''}).`;
 
-    decisionsThisTick += 1;
+    decisions += 1;
 
     broadcastAgentMessage(
       ctx,
@@ -751,21 +795,42 @@ export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
     );
   }
 
+  return { decisions, queries };
+}
+
+/**
+ * 4 & 5. Route Pathfinder + Swarm Logistics Coordinator Agents
+ */
+export function runLogisticsCoordinatorAgent(ctx: AgentContext): void {
+  const { orderMap } = ctx;
+  const routeMemo = new Map<string, PathResult>();
+
+  const rerouteRes = rerouteCompromisedVehicles(ctx, orderMap, routeMemo);
+  const dispatchRes = dispatchPendingOrders(ctx, routeMemo);
+
+  const totalQueries = rerouteRes.queries + dispatchRes.queries;
+  const totalDecisions = rerouteRes.decisions + dispatchRes.decisions;
+
   setAgentActivity(
     ctx,
     'route-pathfinder',
-    pathfinderComputations > 0 ? 'ANALYZING' : 'MONITORING',
-    `Evaluated ${pathfinderComputations} risk-weighted A* corridor queries this cycle.`,
-    pathfinderComputations > 0 ? 1 : 0
+    totalQueries > 0 ? 'ANALYZING' : 'MONITORING',
+    `Evaluated ${totalQueries} risk-weighted A* corridor queries this cycle.`,
+    totalQueries > 0 ? 1 : 0
   );
+
+  let inTransitCount = 0;
+  for (const o of ctx.orders) {
+    if (o.status === 'IN_TRANSIT') inTransitCount += 1;
+  }
 
   setAgentActivity(
     ctx,
     'logistics-coordinator',
-    decisionsThisTick > 0 ? 'COORDINATING' : 'MONITORING',
-    decisionsThisTick > 0
-      ? `Executed ${decisionsThisTick} autonomous dispatch/reroute consensus actions.`
-      : `Supervising ${ctx.orders.filter((o) => o.status === 'IN_TRANSIT').length} active relief deliveries.`,
-    decisionsThisTick
+    totalDecisions > 0 ? 'COORDINATING' : 'MONITORING',
+    totalDecisions > 0
+      ? `Executed ${totalDecisions} autonomous dispatch/reroute consensus actions.`
+      : `Supervising ${inTransitCount} active relief deliveries.`,
+    totalDecisions
   );
 }

@@ -14,8 +14,19 @@ import {
 } from './validation.ts';
 import type { SimulationState } from '../src/shared/types.ts';
 
-const PORT = Number(process.env.PORT ?? 4000);
+const rawPort = Number(process.env.PORT ?? 4000);
+const PORT = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 4000;
 const BASE_TICK_MS = 1100;
+
+function isOriginAllowed(origin: string | undefined): boolean {
+  if (!origin) return true;
+  const configured = (process.env.ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (configured.includes(origin)) return true;
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+}
 
 export function createSwarmServer() {
   const app = express();
@@ -25,17 +36,34 @@ export function createSwarmServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-src https://maps.google.com https://www.google.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    );
     next();
   });
 
-  app.use(cors());
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (isOriginAllowed(origin)) {
+          callback(null, true);
+        } else {
+          callback(null, false);
+        }
+      },
+    })
+  );
   app.use(express.json({ limit: '32kb' }));
 
   const sim = new SwarmSimulation('coastal_monsoon');
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 16 * 1024 });
 
   function broadcastState(state: SimulationState) {
+    if (wss.clients.size === 0) return;
     const payload = JSON.stringify({ type: 'STATE_UPDATE', payload: state });
     for (const client of wss.clients) {
       if (client.readyState === WebSocket.OPEN) {
@@ -53,23 +81,32 @@ export function createSwarmServer() {
     }
   });
 
-  // Simulation heartbeat loop honoring running + speedMultiplier
-  let accumulatorMs = 0;
-  const loopInterval = setInterval(() => {
-    if (!sim.isRunning()) return;
-    const stepMs = BASE_TICK_MS / sim.getSpeedMultiplier();
-    accumulatorMs += 150;
-    if (accumulatorMs >= stepMs) {
-      accumulatorMs = 0;
+  // Dynamic timer scheduling: wakes only when the next simulation tick is due
+  let loopTimer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+
+  const scheduleNextTick = () => {
+    if (loopTimer) {
+      clearTimeout(loopTimer);
+      loopTimer = null;
+    }
+    if (closed || !sim.isRunning()) return;
+    const delayMs = Math.round(BASE_TICK_MS / sim.getSpeedMultiplier());
+    loopTimer = setTimeout(() => {
+      loopTimer = null;
+      if (closed || !sim.isRunning()) return;
       const state = sim.step();
       broadcastState(state);
-    }
-  }, 150);
+      scheduleNextTick();
+    }, delayMs);
+  };
+
+  scheduleNextTick();
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      tick: sim.getState().tick,
+      tick: sim.getTick(),
       platform: process.env.K_SERVICE ? 'cloud-run' : 'local',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     });
@@ -86,6 +123,7 @@ export function createSwarmServer() {
     }
     const requested = typeof req.body?.running === 'boolean' ? req.body.running : !sim.isRunning();
     const state = sim.setRunning(requested);
+    scheduleNextTick();
     broadcastState(state);
     res.json(state);
   });
@@ -97,6 +135,7 @@ export function createSwarmServer() {
       return;
     }
     const state = sim.setSpeed(speed);
+    scheduleNextTick();
     broadcastState(state);
     res.json(state);
   });
@@ -190,6 +229,11 @@ export function createSwarmServer() {
     res.json(result);
   });
 
+  // Explicit 404 JSON for unmatched API endpoints
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
   // Serve static frontend in production when dist/ exists
   const distDir = path.resolve(process.cwd(), 'dist');
   if (fs.existsSync(distDir)) {
@@ -221,7 +265,11 @@ export function createSwarmServer() {
     wss,
     sim,
     close: () => {
-      clearInterval(loopInterval);
+      closed = true;
+      if (loopTimer) {
+        clearTimeout(loopTimer);
+        loopTimer = null;
+      }
       wss.close();
       server.close();
     },
