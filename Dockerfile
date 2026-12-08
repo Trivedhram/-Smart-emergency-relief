@@ -8,6 +8,7 @@ RUN npm ci
 COPY tsconfig.json vite.config.ts index.html ./
 COPY src ./src
 COPY server ./server
+COPY tests ./tests
 RUN npm run build
 
 # Stage 2: Production runtime for Google Cloud Run
