@@ -64,6 +64,12 @@ export function buildGoogleMapsDirectionsEmbedUrl(
   return `https://maps.google.com/maps?saddr=${oLat},${oLon}&daddr=${dLat},${dLon}&output=embed`;
 }
 
+export function getGeminiApiKey(): string | undefined {
+  if (typeof process === 'undefined') return undefined;
+  const key = process.env?.GEMINI_API_KEY?.trim();
+  return key ? key : undefined;
+}
+
 /**
  * Invokes Google Gemini 2.5 Flash for grounded emergency logistics SitRep reasoning.
  * Reads GEMINI_API_KEY strictly from environment variables and times out safely.
@@ -72,7 +78,7 @@ export async function queryGeminiTacticalBriefing(
   userPrompt: string,
   groundedSitrep: string
 ): Promise<string | null> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
 
   const endpoint =

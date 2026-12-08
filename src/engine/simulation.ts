@@ -25,7 +25,7 @@ import {
   type AgentContext,
 } from './agents.ts';
 import { buildScenario } from './scenarios.ts';
-import { queryGeminiTacticalBriefing } from './googleServices.ts';
+import { getGeminiApiKey, queryGeminiTacticalBriefing } from './googleServices.ts';
 
 const INITIAL_AGENTS: Array<Pick<AgentStatus, 'id' | 'name' | 'role'>> = [
   {
@@ -488,7 +488,7 @@ export class SwarmSimulation {
     ].join('\n');
 
     // Optional Gemini enhancement if GEMINI_API_KEY is configured
-    if (process.env.GEMINI_API_KEY) {
+    if (getGeminiApiKey()) {
       try {
         const geminiAnswer = await queryGeminiTacticalBriefing(clean, deterministicSummary);
         if (geminiAnswer) {
@@ -657,7 +657,7 @@ export class SwarmSimulation {
       messages: [...this.messages],
       metrics: this.computeMetrics(),
       history: [...this.history],
-      aiReasoningEnabled: Boolean(process.env.GEMINI_API_KEY),
+      aiReasoningEnabled: Boolean(getGeminiApiKey()),
     };
   }
 }
