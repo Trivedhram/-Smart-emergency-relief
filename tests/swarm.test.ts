@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { computeSafeRoute } from '../src/engine/pathfinder.ts';
 import { buildScenario } from '../src/engine/scenarios.ts';
 import { SwarmSimulation } from '../src/engine/simulation.ts';
-import { buildGoogleMapsNodeUrl, buildGoogleMapsRouteUrl } from '../src/engine/googleServices.ts';
+import {
+  buildGoogleMapsDirectionsEmbedUrl,
+  buildGoogleMapsEmbedUrl,
+  buildGoogleMapsNodeUrl,
+  buildGoogleMapsPointUrl,
+  buildGoogleMapsRouteUrl,
+  coordsToLatLon,
+} from '../src/engine/googleServices.ts';
 import { createSwarmServer } from '../server/index.ts';
 
 describe('Route Pathfinder Agent (Risk-Weighted A*)', () => {
@@ -225,12 +232,19 @@ describe('Autonomous Multi-Agent Swarm Simulation', () => {
     }
   });
 
-  it('generates valid Google Maps deep-links for facilities and corridors', () => {
+  it('generates valid Google Maps deep-links, GPS coordinates, and embed URLs', () => {
     const scenario = buildScenario('coastal_monsoon');
     const depot = scenario.nodes.find((n) => n.id === 'depot-north')!;
     const hosp = scenario.nodes.find((n) => n.id === 'hosp-stjude')!;
 
     expect(buildGoogleMapsNodeUrl(depot)).toContain('https://www.google.com/maps/search/');
     expect(buildGoogleMapsRouteUrl(depot, hosp)).toContain('https://www.google.com/maps/dir/');
+    expect(buildGoogleMapsEmbedUrl(depot.coords.lat, depot.coords.lon)).toContain('output=embed');
+    expect(buildGoogleMapsDirectionsEmbedUrl(depot, hosp)).toContain('saddr=');
+
+    const gps = coordsToLatLon(500, 320);
+    expect(gps.lat).toBeGreaterThan(29.5);
+    expect(gps.lon).toBeLessThan(-94.8);
+    expect(buildGoogleMapsPointUrl(gps.lat, gps.lon)).toContain(String(gps.lat));
   });
 });

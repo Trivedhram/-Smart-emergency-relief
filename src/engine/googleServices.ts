@@ -1,12 +1,32 @@
 import type { MapNode } from '../shared/types.ts';
 
 /**
+ * Converts logical theater map coordinates (x: 0..1000, y: 0..640)
+ * into real-world WGS84 latitude/longitude coordinates.
+ */
+export function coordsToLatLon(x: number, y: number): { lat: number; lon: number } {
+  const lat = 29.92 - (y / 640) * 0.34;
+  const lon = -95.70 + (x / 1000) * 0.80;
+  return {
+    lat: Math.round(lat * 100000) / 100000,
+    lon: Math.round(lon * 100000) / 100000,
+  };
+}
+
+/**
  * Generates a Google Maps location deep-link for a facility node.
  */
 export function buildGoogleMapsNodeUrl(node: Pick<MapNode, 'coords'>): string {
   const lat = node.coords.lat.toFixed(5);
   const lon = node.coords.lon.toFixed(5);
   return `https://www.google.com/maps/search/?api=1&query=${lat},${lon}`;
+}
+
+/**
+ * Generates a Google Maps location deep-link for arbitrary WGS84 coordinates.
+ */
+export function buildGoogleMapsPointUrl(lat: number, lon: number): string {
+  return `https://www.google.com/maps/search/?api=1&query=${lat.toFixed(5)},${lon.toFixed(5)}`;
 }
 
 /**
@@ -21,6 +41,27 @@ export function buildGoogleMapsRouteUrl(
   const dLat = destination.coords.lat.toFixed(5);
   const dLon = destination.coords.lon.toFixed(5);
   return `https://www.google.com/maps/dir/?api=1&origin=${oLat},${oLon}&destination=${dLat},${dLon}&travelmode=driving`;
+}
+
+/**
+ * Generates an embedded Google Maps URL centered on a coordinate (no API key required).
+ */
+export function buildGoogleMapsEmbedUrl(lat: number, lon: number, zoom = 11): string {
+  return `https://maps.google.com/maps?q=${lat.toFixed(5)},${lon.toFixed(5)}&z=${zoom}&output=embed`;
+}
+
+/**
+ * Generates an embedded Google Maps driving-route URL between origin and destination.
+ */
+export function buildGoogleMapsDirectionsEmbedUrl(
+  origin: Pick<MapNode, 'coords'>,
+  destination: Pick<MapNode, 'coords'>
+): string {
+  const oLat = origin.coords.lat.toFixed(5);
+  const oLon = origin.coords.lon.toFixed(5);
+  const dLat = destination.coords.lat.toFixed(5);
+  const dLon = destination.coords.lon.toFixed(5);
+  return `https://maps.google.com/maps?saddr=${oLat},${oLon}&daddr=${dLat},${dLon}&output=embed`;
 }
 
 /**
