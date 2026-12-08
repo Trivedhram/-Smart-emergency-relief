@@ -45,7 +45,12 @@ export function createSwarmServer() {
   }
 
   wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'STATE_UPDATE', payload: sim.getState() }));
+    ws.on('error', () => {
+      // Ignore client disconnect/abort socket errors cleanly
+    });
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'STATE_UPDATE', payload: sim.getState() }));
+    }
   });
 
   // Simulation heartbeat loop honoring running + speedMultiplier
